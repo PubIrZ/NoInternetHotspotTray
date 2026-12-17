@@ -8,24 +8,28 @@
 #define WM_TRAYICON (WM_USER + 101)
 #define ID_TRAY_EXIT 2001
 
-inline NOTIFYICONDATAW g_nid = {};
+inline NOTIFYICONDATAW& Tray_GetNid() {
+    static NOTIFYICONDATAW nid = {};
+    return nid;
+}
 
 inline void Tray_Minimize(HWND hWnd) {
-    g_nid.cbSize = sizeof(NOTIFYICONDATAW);
-    g_nid.hWnd = hWnd;
-    g_nid.uID = 1;
-    g_nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-    g_nid.uCallbackMessage = WM_TRAYICON;
-    g_nid.hIcon = (HICON)GetClassLongPtrW(hWnd, GCLP_HICON);
-    if (!g_nid.hIcon) g_nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
-    wcscpy_s(g_nid.szTip, L"NoInternetHotspot");
+    NOTIFYICONDATAW& nid = Tray_GetNid();
+    nid.cbSize = sizeof(NOTIFYICONDATAW);
+    nid.hWnd = hWnd;
+    nid.uID = 1;
+    nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    nid.uCallbackMessage = WM_TRAYICON;
+    nid.hIcon = (HICON)GetClassLongPtrW(hWnd, GCLP_HICON);
+    if (!nid.hIcon) nid.hIcon = LoadIconW(NULL, IDI_APPLICATION);
+    wcscpy_s(nid.szTip, L"NoInternetHotspot");
 
-    Shell_NotifyIconW(NIM_ADD, &g_nid);
+    Shell_NotifyIconW(NIM_ADD, &nid);
     ShowWindow(hWnd, SW_HIDE);
 }
 
 inline void Tray_Restore(HWND hWnd) {
-    Shell_NotifyIconW(NIM_DELETE, &g_nid);
+    Shell_NotifyIconW(NIM_DELETE, &Tray_GetNid());
     ShowWindow(hWnd, SW_SHOW);
     SetForegroundWindow(hWnd);
 }
@@ -47,14 +51,14 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             int cmd = TrackPopupMenu(hMenu, TPM_RETURNCMD | TPM_NONOTIFY, pt.x, pt.y, 0, hWnd, NULL);
             DestroyMenu(hMenu);
             if (cmd == ID_TRAY_EXIT) {
-                Shell_NotifyIconW(NIM_DELETE, &g_nid);
+                Shell_NotifyIconW(NIM_DELETE, &Tray_GetNid());
                 PostMessageW(hWnd, WM_CLOSE, 0, 0);
             }
         }
         return 0;
     }
     if (msg == WM_NCDESTROY) {
-        Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        Shell_NotifyIconW(NIM_DELETE, &Tray_GetNid());
         RemoveWindowSubclass(hWnd, Tray_SubclassProc, uIdSubclass);
     }
     return DefSubclassProc(hWnd, msg, wParam, lParam);
