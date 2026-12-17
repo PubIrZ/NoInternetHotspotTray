@@ -1,6 +1,9 @@
 #pragma once
 #include <windows.h>
 #include <shellapi.h>
+#include <commctrl.h>
+
+#pragma comment(lib, "comctl32.lib")
 
 #define WM_TRAYICON (WM_USER + 101)
 #define ID_TRAY_EXIT 2001
@@ -27,10 +30,10 @@ inline void Tray_Restore(HWND hWnd) {
     SetForegroundWindow(hWnd);
 }
 
-inline bool Tray_HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     if (msg == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_MINIMIZE) {
         Tray_Minimize(hWnd);
-        return true;
+        return 0;
     }
     if (msg == WM_TRAYICON) {
         if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
@@ -48,10 +51,17 @@ inline bool Tray_HandleMessage(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam
                 PostMessageW(hWnd, WM_CLOSE, 0, 0);
             }
         }
-        return true;
+        return 0;
     }
-    if (msg == WM_DESTROY) {
+    if (msg == WM_NCDESTROY) {
         Shell_NotifyIconW(NIM_DELETE, &g_nid);
+        RemoveWindowSubclass(hWnd, Tray_SubclassProc, uIdSubclass);
     }
-    return false;
+    return DefSubclassProc(hWnd, msg, wParam, lParam);
+}
+
+inline void Tray_Attach(HWND hWnd) {
+    if (hWnd) {
+        SetWindowSubclass(hWnd, Tray_SubclassProc, 1, 0);
+    }
 }
