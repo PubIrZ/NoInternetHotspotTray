@@ -1,10 +1,14 @@
 name: Build NoInternetHotspotTray
 
 on:
-  push:
-    branches: [ main, master ]
+  # push:
+  #   branches: [ main, master ]
   workflow_dispatch:
 
+jobs:
+  build:
+    runs-on: windows-latest
+    
 jobs:
   build:
     runs-on: windows-latest
