@@ -146,24 +146,154 @@ inline void Tray_SaveConfig() {
     WritePrivateProfileStringW(L"Network", L"Adapter", t.cfg.adapter, ini.c_str());
     Tray_SyncHotspotFromUI(t.hMainWnd);
 }
-inline void Tray_RunHidden(const std::wstring& cmdLine) {
-    STARTUPINFOW si = {};
-    si.cb = sizeof(si);
-    si.dwFlags = STARTF_USESHOWWINDOW;
-    si.wShowWindow = SW_HIDE;
-    PROCESS_INFORMATION pi = {};
-    std::wstring cmd = cmdLine;
-    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 5000);
-        CloseHandle(pi.hProcess);
-        CloseHandle(pi.hThread);
+
+//2
+#include <wbemidl.h>
+#include <comdef.h>
+#pragma comment(lib, "wbemuuid.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+
+// Activa privilegios de sistema en el token del proceso (igual que hace PowerShell)
+inline void Tray_EnablePrivilege(LPCWSTR privName) {
+    HANDLE hToken = NULL;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
+        TOKEN_PRIVILEGES tp = {};
+        if (LookupPrivilegeValueW(NULL, privName, &tp.Privileges[0].Luid)) {
+            tp.PrivilegeCount = 1;
+            tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+            AdjustTokenPrivileges(hToken, FALSE, &tp, sizeof(tp), NULL, NULL);
+        }
+        CloseHandle(hToken);
     }
 }
 
+// Reinicia el servicio icssvc de forma nativa mediante Service Control Manager
+inline void Tray_RestartIcsServiceNative() {
+    SC_HANDLE hSCM = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
+    if (!hSCM) return;
+
+    SC_HANDLE hSvc = OpenServiceW(hSCM, L"icssvc", SERVICE_STOP | SERVICE_START | SERVICE_QUERY_STATUS);
+    if (hSvc) {
+        SERVICE_STATUS status = {};
+        ControlService(hSvc, SERVICE_CONTROL_STOP, &status);
+        for (int i = 0; i < 20; i++) {
+            if (!QueryServiceStatus(hSvc, &status) || status.dwCurrentState == SERVICE_STOPPED) break;
+            Sleep(250);
+        }
+        StartServiceW(hSvc, 0, NULL);
+        CloseServiceHandle(hSvc);
+    }
+    CloseServiceHandle(hSCM);
+}
+
+// Configura IP, Máscara y DNS del adaptador mediante WMI COM nativo (sin netsh)
+inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t* ip, const wchar_t* mask, const wchar_t* dns) {
+    if (!adapterName || wcslen(adapterName) == 0) return;
+
+    HRESULT hr = CoInitializeEx(0, COINIT_MULTITHREADED);
+    bool didInit = SUCCEEDED(hr);
+
+    IWbemLocator* pLoc = NULL;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER, IID_IWbemLocator, (LPVOID*)&pLoc))) {
+        IWbemServices* pSvc = NULL;
+        if (SUCCEEDED(pLoc->ConnectServer(_bstr_t(L"ROOT\\CIMV2"), NULL, NULL, 0, 0, 0, 0, &pSvc))) {
+            CoSetProxyBlanket(pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
+
+            // Buscar el índice del adaptador por su nombre visible (NetConnectionID)
+            std::wstring query = L"SELECT InterfaceIndex FROM Win32_NetworkAdapter WHERE NetConnectionID = '" + std::wstring(adapterName) + L"'";
+            IEnumWbemClassObject* pEnum = NULL;
+            if (SUCCEEDED(pSvc->ExecQuery(_bstr_t(L"WQL"), _bstr_t(query.c_str()), WBEM_FLAG_FORWARD_ONLY, NULL, &pEnum))) {
+                IWbemClassObject* pObj = NULL;
+                ULONG ret = 0;
+                if (pEnum->Next(WBEM_INFINITE, 1, &pObj, &ret) == S_OK && ret > 0) {
+                    VARIANT vtIdx;
+                    VariantInit(&vtIdx);
+                    if (SUCCEEDED(pObj->Get(L"InterfaceIndex", 0, &vtIdx, 0, 0)) && vtIdx.vt == VT_I4) {
+                        wchar_t objPath[128] = {};
+                        swprintf_s(objPath, L"Win32_NetworkAdapterConfiguration.Index=%d", vtIdx.lVal);
+
+                        IWbemClassObject* pClass = NULL;
+                        if (SUCCEEDED(pSvc->GetObject(_bstr_t(L"Win32_NetworkAdapterConfiguration"), 0, NULL, &pClass, NULL))) {
+                            // 1. Aplicar IP y Máscara (EnableStatic)
+                            IWbemClassObject* pInStatic = NULL;
+                            if (SUCCEEDED(pClass->GetMethod(L"EnableStatic", 0, &pInStatic, NULL)) && pInStatic) {
+                                IWbemClassObject* pInstStatic = NULL;
+                                pInStatic->SpawnInstance(0, &pInstStatic);
+
+                                SAFEARRAY* saIp = SafeArrayCreateVector(VT_BSTR, 0, 1);
+                                SAFEARRAY* saMask = SafeArrayCreateVector(VT_BSTR, 0, 1);
+                                LONG idx = 0;
+                                BSTR bIp = SysAllocString(ip);
+                                BSTR bMask = SysAllocString(mask);
+                                SafeArrayPutElement(saIp, &idx, bIp);
+                                SafeArrayPutElement(saMask, &idx, bMask);
+
+                                VARIANT vIp, vMask;
+                                vIp.vt = VT_ARRAY | VT_BSTR; vIp.parray = saIp;
+                                vMask.vt = VT_ARRAY | VT_BSTR; vMask.parray = saMask;
+
+                                pInstStatic->Put(L"IPAddress", 0, &vIp, 0);
+                                pInstStatic->Put(L"SubnetMask", 0, &vMask, 0);
+
+                                IWbemClassObject* pOut = NULL;
+                                pSvc->ExecMethod(_bstr_t(objPath), _bstr_t(L"EnableStatic"), 0, NULL, pInstStatic, &pOut, NULL);
+                                if (pOut) pOut->Release();
+                                VariantClear(&vIp);
+                                VariantClear(&vMask);
+                                pInstStatic->Release();
+                                pInStatic->Release();
+                            }
+
+                            // 2. Aplicar DNS (SetDNSServerSearchOrder)
+                            if (dns && wcslen(dns) > 0) {
+                                IWbemClassObject* pInDns = NULL;
+                                if (SUCCEEDED(pClass->GetMethod(L"SetDNSServerSearchOrder", 0, &pInDns, NULL)) && pInDns) {
+                                    IWbemClassObject* pInstDns = NULL;
+                                    pInDns->SpawnInstance(0, &pInstDns);
+
+                                    SAFEARRAY* saDns = SafeArrayCreateVector(VT_BSTR, 0, 1);
+                                    LONG idx = 0;
+                                    BSTR bDns = SysAllocString(dns);
+                                    SafeArrayPutElement(saDns, &idx, bDns);
+
+                                    VARIANT vDns;
+                                    vDns.vt = VT_ARRAY | VT_BSTR; vDns.parray = saDns;
+                                    pInstDns->Put(L"DNSServerSearchOrder", 0, &vDns, 0);
+
+                                    IWbemClassObject* pOut = NULL;
+                                    pSvc->ExecMethod(_bstr_t(objPath), _bstr_t(L"SetDNSServerSearchOrder"), 0, NULL, pInstDns, &pOut, NULL);
+                                    if (pOut) pOut->Release();
+                                    VariantClear(&vDns);
+                                    pInstDns->Release();
+                                    pInDns->Release();
+                                }
+                            }
+                            pClass->Release();
+                        }
+                    }
+                    VariantClear(&vtIdx);
+                    pObj->Release();
+                }
+                pEnum->Release();
+            }
+            pSvc->Release();
+        }
+        pLoc->Release();
+    }
+    if (didInit) CoUninitialize();
+}
+
+// Función principal 100% nativa (sin lanzar ningún ejecutable externo)
 inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     TrayState& t = GetTray();
+
+    // Activar privilegios elevados en el token del proceso
+    Tray_EnablePrivilege(SE_RESTORE_NAME);
+    Tray_EnablePrivilege(SE_BACKUP_NAME);
+
     HKEY hKey = NULL;
-    LONG res = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters", 0, KEY_SET_VALUE, &hKey);
+    LONG res = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters", 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey);
     if (res != ERROR_SUCCESS) {
         if (showMsg) {
             MessageBoxW(hOwner, L"No se pudo escribir ScopeAddress en el Registro.\nAsegúrate de ejecutar el programa como Administrador.", L"Permisos insuficientes", MB_ICONWARNING | MB_OK);
@@ -176,96 +306,19 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     RegSetValueExW(hKey, L"ScopeAddressBackup", 0, REG_SZ, (const BYTE*)t.cfg.ip, len);
     RegCloseKey(hKey);
 
-    Tray_RunHidden(L"powershell.exe -NoProfile -WindowStyle Hidden -Command \"Restart-Service icssvc -Force\"");
+    // 1. Reiniciar servicio icssvc de forma nativa
+    Tray_RestartIcsServiceNative();
 
-    if (wcslen(t.cfg.adapter) > 0) {
-        std::wstring cmdIp = L"netsh interface ip set address name=\"" + std::wstring(t.cfg.adapter) + L"\" static " + std::wstring(t.cfg.ip) + L" " + std::wstring(t.cfg.mask);
-        Tray_RunHidden(cmdIp);
-
-        if (wcslen(t.cfg.dns) > 0) {
-            std::wstring cmdDns = L"netsh interface ip set dns name=\"" + std::wstring(t.cfg.adapter) + L"\" static " + std::wstring(t.cfg.dns);
-            Tray_RunHidden(cmdDns);
-        }
-    }
+    // 2. Aplicar IP, Máscara y DNS al adaptador mediante WMI COM nativo
+    Tray_SetAdapterIpWmiNative(t.cfg.adapter, t.cfg.ip, t.cfg.mask, t.cfg.dns);
 
     if (showMsg) {
-        MessageBoxW(hOwner, L"Configuración de red aplicada correctamente.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
+        MessageBoxW(hOwner, L"Configuración de red aplicada de forma nativa.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
     }
     return true;
 }
 
-inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
-    TrayState& t = GetTray();
-    switch (msg) {
-    case WM_CREATE: {
-        HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-        auto addLabel = [&](const wchar_t* text, int y) {
-            HWND h = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, 15, y + 3, 120, 20, hDlg, NULL, NULL, NULL);
-            SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
-        };
-        auto addEdit = [&](const wchar_t* val, int y, int id) {
-            HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", val, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 140, y, 210, 22, hDlg, (HMENU)(INT_PTR)id, NULL, NULL);
-            SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
-        };
-
-        addLabel(L"IP / Gateway:", 15);
-        addEdit(t.cfg.ip, 15, IDC_EDIT_IP);
-
-        addLabel(L"Máscara de subred:", 48);
-        addEdit(t.cfg.mask, 48, IDC_EDIT_MASK);
-
-        addLabel(L"Servidor DNS:", 81);
-        addEdit(t.cfg.dns, 81, IDC_EDIT_DNS);
-
-        addLabel(L"Nombre Adaptador:", 114);
-        addEdit(t.cfg.adapter, 114, IDC_EDIT_ADAPTER);
-
-        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 140, 155, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
-        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 265, 155, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
-        SendMessageW(hBtnSave, WM_SETFONT, (WPARAM)hFont, TRUE);
-        SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
-        return 0;
-    }
-    case WM_COMMAND:
-        if (LOWORD(wParam) == IDC_BTN_SAVE) {
-            GetDlgItemTextW(hDlg, IDC_EDIT_IP, t.cfg.ip, 64);
-            GetDlgItemTextW(hDlg, IDC_EDIT_MASK, t.cfg.mask, 64);
-            GetDlgItemTextW(hDlg, IDC_EDIT_DNS, t.cfg.dns, 64);
-            GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
-            Tray_SaveConfig();
-            Tray_ApplyNetworkConfig(hDlg, true);
-            DestroyWindow(hDlg);
-            return 0;
-        }
-        if (LOWORD(wParam) == IDC_BTN_CANCEL) {
-            DestroyWindow(hDlg);
-            return 0;
-        }
-        break;
-    case WM_CLOSE:
-        DestroyWindow(hDlg);
-        return 0;
-    }
-    return DefWindowProcW(hDlg, msg, wParam, lParam);
-}
-
-inline void Tray_OpenConfigWindow(HWND hParent) {
-    static bool registered = false;
-    if (!registered) {
-        WNDCLASSW wc = {};
-        wc.lpfnWndProc = Tray_ConfigDlgProc;
-        wc.hInstance = GetModuleHandleW(NULL);
-        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW);
-        wc.lpszClassName = L"TrayNetConfigWnd";
-        RegisterClassW(&wc);
-        registered = true;
-    }
-
-    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuración de Red Hotspot",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 380, 235, hParent, NULL, GetModuleHandleW(NULL), NULL);
-    ShowWindow(hDlg, SW_SHOW);
-    UpdateWindow(hDlg);
-}
+// 3
 inline HICON Tray_CreateStatusIcon(COLORREF color) {
     int size = 16;
     HDC hdcScreen = GetDC(NULL);
