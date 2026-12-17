@@ -19,11 +19,13 @@ jobs:
           $file = "Main.cpp"
           $content = Get-Content $file -Raw
           
-          # 1. Añadir cabecera al principio
+          if ($content -notmatch 'wWinMain\s*\([^)]+\)\s*\{') {
+            Write-Error "No se encontro wWinMain en Main.cpp"
+            exit 1
+          }
+
           $content = "#include `"Tray/TrayAddon.h`"`r`n" + $content
-          
-          # 2. Enganchar la ventana justo despues de ShowWindow(variable, ...)
-          $content = $content -replace '(ShowWindow\s*\(\s*([a-zA-Z0-9_]+)\s*,[^;]+\);)', "`$1`r`n    Tray_Attach(`$2);"
+          $content = $content -replace '(wWinMain\s*\([^)]+\)\s*\{)', "`$1`r`n    Tray_InstallHook();"
           
           Set-Content $file $content -Encoding UTF8
 
@@ -33,8 +35,12 @@ jobs:
       - name: Compilar en Release x64
         run: msbuild NoInternetHotspot.sln /p:Configuration=Release /p:Platform=x64
 
+      - name: Renombrar ejecutable
+        shell: pwsh
+        run: Rename-Item -Path "x64/Release/NoInternetHotspot.exe" -NewName "NoInternetHotspotTray-x64.exe"
+
       - name: Subir ejecutable compilado
         uses: actions/upload-artifact@v4
         with:
           name: NoInternetHotspotTray-x64
-          path: x64/Release/NoInternetHotspot.exe
+          path: x64/Release/NoInternetHotspotTray-x64.exe
