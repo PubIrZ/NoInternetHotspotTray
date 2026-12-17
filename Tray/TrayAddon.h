@@ -318,7 +318,82 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     return true;
 }
 
+inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
+    TrayState& t = GetTray();
+    switch (msg) {
+    case WM_CREATE: {
+        HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+        auto addLabel = [&](const wchar_t* text, int y) {
+            HWND h = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, 15, y + 3, 120, 20, hDlg, NULL, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
+        };
+        auto addEdit = [&](const wchar_t* val, int y, int id) {
+            HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", val, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 140, y, 210, 22, hDlg, (HMENU)(INT_PTR)id, NULL, NULL);
+            SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
+        };
+
+        addLabel(L"IP / Gateway:", 15);
+        addEdit(t.cfg.ip, 15, IDC_EDIT_IP);
+
+        addLabel(L"Máscara de subred:", 48);
+        addEdit(t.cfg.mask, 48, IDC_EDIT_MASK);
+
+        addLabel(L"Servidor DNS:", 81);
+        addEdit(t.cfg.dns, 81, IDC_EDIT_DNS);
+
+        addLabel(L"Nombre Adaptador:", 114);
+        addEdit(t.cfg.adapter, 114, IDC_EDIT_ADAPTER);
+
+        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 140, 155, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
+        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 265, 155, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
+        SendMessageW(hBtnSave, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
+        return 0;
+    }
+    case WM_COMMAND:
+        if (LOWORD(wParam) == IDC_BTN_SAVE) {
+            GetDlgItemTextW(hDlg, IDC_EDIT_IP, t.cfg.ip, 64);
+            GetDlgItemTextW(hDlg, IDC_EDIT_MASK, t.cfg.mask, 64);
+            GetDlgItemTextW(hDlg, IDC_EDIT_DNS, t.cfg.dns, 64);
+            GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
+            Tray_SaveConfig();
+            Tray_ApplyNetworkConfig(hDlg, true);
+            DestroyWindow(hDlg);
+            return 0;
+        }
+        if (LOWORD(wParam) == IDC_BTN_CANCEL) {
+            DestroyWindow(hDlg);
+            return 0;
+        }
+        break;
+    case WM_CLOSE:
+        DestroyWindow(hDlg);
+        return 0;
+    }
+    return DefWindowProcW(hDlg, msg, wParam, lParam);
+}
+
+inline void Tray_OpenConfigWindow(HWND hParent) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSW wc = {};
+        wc.lpfnWndProc = Tray_ConfigDlgProc;
+        wc.hInstance = GetModuleHandleW(NULL);
+        wc.hbrBackground = (HBRUSH)(COLOR_WINDOW);
+        wc.lpszClassName = L"TrayNetConfigWnd";
+        RegisterClassW(&wc);
+        registered = true;
+    }
+
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuración de Red Hotspot",
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 380, 235, hParent, NULL, GetModuleHandleW(NULL), NULL);
+    ShowWindow(hDlg, SW_SHOW);
+    UpdateWindow(hDlg);
+}
+
 // 3
+/*
+    Bolas
 inline HICON Tray_CreateStatusIcon(COLORREF color) {
     int size = 16;
     HDC hdcScreen = GetDC(NULL);
@@ -355,6 +430,72 @@ inline HICON Tray_CreateStatusIcon(COLORREF color) {
     SelectObject(hdcMem, oldBrush);
     SelectObject(hdcMem, oldBmp);
     DeleteObject(hPen);
+    DeleteObject(hBrush);
+    DeleteDC(hdcMem);
+    ReleaseDC(NULL, hdcScreen);
+
+    ICONINFO ii = {};
+    ii.fIcon = TRUE;
+    ii.hbmMask = hbmMask;
+    ii.hbmColor = hbmColor;
+    HICON hIcon = CreateIconIndirect(&ii);
+
+    DeleteObject(hbmColor);
+    DeleteObject(hbmMask);
+    return hIcon;
+}
+*/
+// Wifi
+inline HICON Tray_CreateStatusIcon(COLORREF color) {
+    int size = 16;
+    HDC hdcScreen = GetDC(NULL);
+    HDC hdcMem = CreateCompatibleDC(hdcScreen);
+    
+    BITMAPINFO bmi = {};
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = size;
+    bmi.bmiHeader.biHeight = size;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void* pvBits = NULL;
+    HBITMAP hbmColor = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
+    HBITMAP hbmMask = CreateBitmap(size, size, 1, 1, NULL);
+
+    HGDIOBJ oldBmp = SelectObject(hdcMem, hbmColor);
+    DWORD* pixels = (DWORD*)pvBits;
+    for (int i = 0; i < size * size; i++) pixels[i] = 0x00000000;
+
+    // 1. Dibujar arcos de señal Wi-Fi con grosor de 2px
+    HPEN hPen = CreatePen(PS_SOLID, 2, color);
+    HGDIOBJ oldPen = SelectObject(hdcMem, hPen);
+
+    // Arco exterior
+    Arc(hdcMem, 1, 2, 15, 16, 14, 6, 2, 6);
+    // Arco interior
+    Arc(hdcMem, 4, 6, 12, 14, 11, 9, 5, 9);
+
+    SelectObject(hdcMem, oldPen);
+    DeleteObject(hPen);
+
+    // 2. Dibujar punto base emisor
+    HBRUSH hBrush = CreateSolidBrush(color);
+    HPEN hDotPen = CreatePen(PS_SOLID, 1, color);
+    HGDIOBJ oldBrush = SelectObject(hdcMem, hBrush);
+    oldPen = SelectObject(hdcMem, hDotPen);
+
+    Ellipse(hdcMem, 6, 11, 10, 15);
+
+    // Hacer opacos únicamente los píxeles dibujados
+    for (int i = 0; i < size * size; i++) {
+        if ((pixels[i] & 0x00FFFFFF) != 0) pixels[i] |= 0xFF000000;
+    }
+
+    SelectObject(hdcMem, oldPen);
+    SelectObject(hdcMem, oldBrush);
+    SelectObject(hdcMem, oldBmp);
+    DeleteObject(hDotPen);
     DeleteObject(hBrush);
     DeleteDC(hdcMem);
     ReleaseDC(NULL, hdcScreen);
