@@ -33,7 +33,7 @@ jobs:
         uses: microsoft/setup-msbuild@v2
 
       - name: Compilar en Release x64
-        run: msbuild NoInternetHotspot.sln /p:Configuration=Release /p:Platform=x64
+        run: msbuild NoInternetHotspot.sln /p:Configuration=Release /p:Platform=x64 /p:AdditionalOptions="/utf-8" /p:UACExecutionLevel=requireAdministrator
 
       - name: Renombrar ejecutable
         shell: pwsh
