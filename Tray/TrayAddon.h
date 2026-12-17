@@ -7,14 +7,17 @@
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
+#pragma comment(lib, "shell32.lib")
 
 #define WM_TRAYICON (WM_USER + 101)
 #define IDT_TRAY_STATUS 1001
+#define IDT_AUTO_START  1002
 
-#define ID_TRAY_DISPLAY 2001
-#define ID_TRAY_TOGGLE  2002
-#define ID_TRAY_CONFIG  2003
-#define ID_TRAY_EXIT    2004
+#define ID_TRAY_DISPLAY  2001
+#define ID_TRAY_TOGGLE   2002
+#define ID_TRAY_CONFIG   2003
+#define ID_TRAY_ADAPTERS 2004
+#define ID_TRAY_EXIT     2005
 
 #define IDC_EDIT_IP      3001
 #define IDC_EDIT_MASK    3002
@@ -27,7 +30,7 @@ struct NetConfig {
     wchar_t ip[64]       = L"192.168.73.1";
     wchar_t mask[64]     = L"255.255.255.0";
     wchar_t dns[64]      = L"8.8.8.8";
-    wchar_t adapter[128] = L"Conexión de área local* 12";
+    wchar_t adapter[128] = L"Conexi\u00F3n de \u00E1rea local* 12";
 };
 
 struct HotspotConfig {
@@ -44,6 +47,7 @@ struct TrayState {
     bool isRunning = false;
     bool inTray = false;
     bool uiPopulated = false;
+    bool cmdStartFlag = false;
     HICON iconGreen = NULL;
     HICON iconRed = NULL;
     NetConfig cfg;
@@ -95,7 +99,7 @@ inline void Tray_PushHotspotToUI(HWND hWnd) {
     if (edits.size() >= 1) SetWindowTextW(edits[0], t.hs.ssid);
     if (edits.size() >= 2) SetWindowTextW(edits[1], t.hs.password);
     if (checks.size() >= 1) SendMessageW(checks[0], BM_SETCHECK, t.hs.autoAccept ? BST_CHECKED : BST_UNCHECKED, 0);
-    if (checks.size() >= 2) SendMessageW(checks[1], BM_SETCHECK, t.hs.autoStart ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (checks.size() >= 2) SendMessageW(checks[1], BM_SETCHECK, (t.hs.autoStart || t.cmdStartFlag) ? BST_CHECKED : BST_UNCHECKED, 0);
 }
 
 inline void Tray_SyncHotspotFromUI(HWND hWnd) {
@@ -129,12 +133,41 @@ inline void Tray_LoadConfig() {
     GetPrivateProfileStringW(L"Network", L"IP", L"192.168.73.1", t.cfg.ip, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"Mask", L"255.255.255.0", t.cfg.mask, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"DNS", L"8.8.8.8", t.cfg.dns, 64, ini.c_str());
-    GetPrivateProfileStringW(L"Network", L"Adapter", L"Conexión de área local* 12", t.cfg.adapter, 128, ini.c_str());
+    GetPrivateProfileStringW(L"Network", L"Adapter", L"Conexi\u00F3n de \u00E1rea local* 12", t.cfg.adapter, 128, ini.c_str());
 
     GetPrivateProfileStringW(L"Hotspot", L"SSID", L"", t.hs.ssid, 128, ini.c_str());
     GetPrivateProfileStringW(L"Hotspot", L"Password", L"", t.hs.password, 128, ini.c_str());
     t.hs.autoAccept = GetPrivateProfileIntW(L"Hotspot", L"AutoAccept", 1, ini.c_str());
     t.hs.autoStart  = GetPrivateProfileIntW(L"Hotspot", L"AutoStart", 0, ini.c_str());
+
+    int argc = 0;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    bool updatedFromArgs = false;
+
+    if (argv) {
+        for (int i = 1; i < argc; i++) {
+            if (_wcsicmp(argv[i], L"/start") == 0 || _wcsicmp(argv[i], L"-start") == 0) {
+                t.cmdStartFlag = true;
+            } else if ((_wcsicmp(argv[i], L"/ssid") == 0 || _wcsicmp(argv[i], L"-ssid") == 0) && (i + 1 < argc)) {
+                wcscpy_s(t.hs.ssid, argv[++i]);
+                updatedFromArgs = true;
+            } else if ((_wcsicmp(argv[i], L"/pass") == 0 || _wcsicmp(argv[i], L"-pass") == 0) && (i + 1 < argc)) {
+                wcscpy_s(t.hs.password, argv[++i]);
+                updatedFromArgs = true;
+            } else if ((_wcsicmp(argv[i], L"/auto") == 0 || _wcsicmp(argv[i], L"-auto") == 0) && (i + 1 < argc)) {
+                i++;
+                t.hs.autoAccept = (_wcsicmp(argv[i], L"true") == 0 || _wcsicmp(argv[i], L"1") == 0) ? 1 : 0;
+                updatedFromArgs = true;
+            }
+        }
+        LocalFree(argv);
+    }
+
+    if (updatedFromArgs && wcslen(t.hs.ssid) > 0) {
+        WritePrivateProfileStringW(L"Hotspot", L"SSID", t.hs.ssid, ini.c_str());
+        WritePrivateProfileStringW(L"Hotspot", L"Password", t.hs.password, ini.c_str());
+        WritePrivateProfileStringW(L"Hotspot", L"AutoAccept", t.hs.autoAccept ? L"1" : L"0", ini.c_str());
+    }
 }
 
 inline void Tray_SaveConfig() {
@@ -154,7 +187,6 @@ inline void Tray_SaveConfig() {
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 
-// Activa privilegios de sistema en el token del proceso (igual que hace PowerShell)
 inline void Tray_EnablePrivilege(LPCWSTR privName) {
     HANDLE hToken = NULL;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
@@ -168,7 +200,6 @@ inline void Tray_EnablePrivilege(LPCWSTR privName) {
     }
 }
 
-// Reinicia el servicio icssvc de forma nativa mediante Service Control Manager
 inline void Tray_RestartIcsServiceNative() {
     SC_HANDLE hSCM = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     if (!hSCM) return;
@@ -187,7 +218,6 @@ inline void Tray_RestartIcsServiceNative() {
     CloseServiceHandle(hSCM);
 }
 
-// Configura IP, Máscara y DNS del adaptador mediante WMI COM nativo (sin netsh)
 inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t* ip, const wchar_t* mask, const wchar_t* dns) {
     if (!adapterName || wcslen(adapterName) == 0) return;
 
@@ -200,7 +230,6 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
         if (SUCCEEDED(pLoc->ConnectServer(_bstr_t(L"ROOT\\CIMV2"), NULL, NULL, 0, 0, 0, 0, &pSvc))) {
             CoSetProxyBlanket(pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
 
-            // Buscar el índice del adaptador por su nombre visible (NetConnectionID)
             std::wstring query = L"SELECT InterfaceIndex FROM Win32_NetworkAdapter WHERE NetConnectionID = '" + std::wstring(adapterName) + L"'";
             IEnumWbemClassObject* pEnum = NULL;
             if (SUCCEEDED(pSvc->ExecQuery(_bstr_t(L"WQL"), _bstr_t(query.c_str()), WBEM_FLAG_FORWARD_ONLY, NULL, &pEnum))) {
@@ -215,7 +244,6 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
 
                         IWbemClassObject* pClass = NULL;
                         if (SUCCEEDED(pSvc->GetObject(_bstr_t(L"Win32_NetworkAdapterConfiguration"), 0, NULL, &pClass, NULL))) {
-                            // 1. Aplicar IP y Máscara (EnableStatic)
                             IWbemClassObject* pInStatic = NULL;
                             if (SUCCEEDED(pClass->GetMethod(L"EnableStatic", 0, &pInStatic, NULL)) && pInStatic) {
                                 IWbemClassObject* pInstStatic = NULL;
@@ -245,7 +273,6 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
                                 pInStatic->Release();
                             }
 
-                            // 2. Aplicar DNS (SetDNSServerSearchOrder)
                             if (dns && wcslen(dns) > 0) {
                                 IWbemClassObject* pInDns = NULL;
                                 if (SUCCEEDED(pClass->GetMethod(L"SetDNSServerSearchOrder", 0, &pInDns, NULL)) && pInDns) {
@@ -284,11 +311,10 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
     if (didInit) CoUninitialize();
 }
 
-// Función principal 100% nativa (sin lanzar ningún ejecutable externo)
+//3
 inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     TrayState& t = GetTray();
 
-    // Activar privilegios elevados en el token del proceso
     Tray_EnablePrivilege(SE_RESTORE_NAME);
     Tray_EnablePrivilege(SE_BACKUP_NAME);
 
@@ -296,7 +322,7 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     LONG res = RegOpenKeyExW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Services\\SharedAccess\\Parameters", 0, KEY_SET_VALUE | KEY_WOW64_64KEY, &hKey);
     if (res != ERROR_SUCCESS) {
         if (showMsg) {
-            MessageBoxW(hOwner, L"No se pudo escribir ScopeAddress en el Registro.\nAsegúrate de ejecutar el programa como Administrador.", L"Permisos insuficientes", MB_ICONWARNING | MB_OK);
+            MessageBoxW(hOwner, L"No se pudo escribir ScopeAddress en el Registro.\nAseg\u00FArate de ejecutar el programa como Administrador.", L"Permisos insuficientes", MB_ICONWARNING | MB_OK);
         }
         return false;
     }
@@ -306,14 +332,11 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     RegSetValueExW(hKey, L"ScopeAddressBackup", 0, REG_SZ, (const BYTE*)t.cfg.ip, len);
     RegCloseKey(hKey);
 
-    // 1. Reiniciar servicio icssvc de forma nativa
     Tray_RestartIcsServiceNative();
-
-    // 2. Aplicar IP, Máscara y DNS al adaptador mediante WMI COM nativo
     Tray_SetAdapterIpWmiNative(t.cfg.adapter, t.cfg.ip, t.cfg.mask, t.cfg.dns);
 
     if (showMsg) {
-        MessageBoxW(hOwner, L"Configuración de red aplicada de forma nativa.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
+        MessageBoxW(hOwner, L"Configuraci\u00F3n de red aplicada de forma nativa.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
     }
     return true;
 }
@@ -335,7 +358,7 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
         addLabel(L"IP / Gateway:", 15);
         addEdit(t.cfg.ip, 15, IDC_EDIT_IP);
 
-        addLabel(L"Máscara de subred:", 48);
+        addLabel(L"M\u00E1scara de subred:", 48);
         addEdit(t.cfg.mask, 48, IDC_EDIT_MASK);
 
         addLabel(L"Servidor DNS:", 81);
@@ -385,15 +408,13 @@ inline void Tray_OpenConfigWindow(HWND hParent) {
         registered = true;
     }
 
-    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuración de Red Hotspot",
+    HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuraci\u00F3n de Red Hotspot",
         WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 380, 235, hParent, NULL, GetModuleHandleW(NULL), NULL);
     ShowWindow(hDlg, SW_SHOW);
     UpdateWindow(hDlg);
 }
 
-// 3
-/*
-    Bolas
+//4
 inline HICON Tray_CreateStatusIcon(COLORREF color) {
     int size = 16;
     HDC hdcScreen = GetDC(NULL);
@@ -415,71 +436,15 @@ inline HICON Tray_CreateStatusIcon(COLORREF color) {
     DWORD* pixels = (DWORD*)pvBits;
     for (int i = 0; i < size * size; i++) pixels[i] = 0x00000000;
 
-    HBRUSH hBrush = CreateSolidBrush(color);
-    HPEN hPen = CreatePen(PS_SOLID, 1, RGB(30, 30, 30));
-    HGDIOBJ oldBrush = SelectObject(hdcMem, hBrush);
-    HGDIOBJ oldPen = SelectObject(hdcMem, hPen);
-
-    Ellipse(hdcMem, 1, 1, size - 1, size - 1);
-
-    for (int i = 0; i < size * size; i++) {
-        if ((pixels[i] & 0x00FFFFFF) != 0) pixels[i] |= 0xFF000000;
-    }
-
-    SelectObject(hdcMem, oldPen);
-    SelectObject(hdcMem, oldBrush);
-    SelectObject(hdcMem, oldBmp);
-    DeleteObject(hPen);
-    DeleteObject(hBrush);
-    DeleteDC(hdcMem);
-    ReleaseDC(NULL, hdcScreen);
-
-    ICONINFO ii = {};
-    ii.fIcon = TRUE;
-    ii.hbmMask = hbmMask;
-    ii.hbmColor = hbmColor;
-    HICON hIcon = CreateIconIndirect(&ii);
-
-    DeleteObject(hbmColor);
-    DeleteObject(hbmMask);
-    return hIcon;
-}
-*/
-// Wifi
-inline HICON Tray_CreateStatusIcon(COLORREF color) {
-    int size = 16;
-    HDC hdcScreen = GetDC(NULL);
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = size;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* pvBits = NULL;
-    HBITMAP hbmColor = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
-    HBITMAP hbmMask = CreateBitmap(size, size, 1, 1, NULL);
-
-    HGDIOBJ oldBmp = SelectObject(hdcMem, hbmColor);
-    DWORD* pixels = (DWORD*)pvBits;
-    for (int i = 0; i < size * size; i++) pixels[i] = 0x00000000;
-
-    // 1. Dibujar arcos de señal Wi-Fi con grosor de 2px
     HPEN hPen = CreatePen(PS_SOLID, 2, color);
     HGDIOBJ oldPen = SelectObject(hdcMem, hPen);
 
-    // Arco exterior
     Arc(hdcMem, 1, 2, 15, 16, 14, 6, 2, 6);
-    // Arco interior
     Arc(hdcMem, 4, 6, 12, 14, 11, 9, 5, 9);
 
     SelectObject(hdcMem, oldPen);
     DeleteObject(hPen);
 
-    // 2. Dibujar punto base emisor
     HBRUSH hBrush = CreateSolidBrush(color);
     HPEN hDotPen = CreatePen(PS_SOLID, 1, color);
     HGDIOBJ oldBrush = SelectObject(hdcMem, hBrush);
@@ -487,7 +452,6 @@ inline HICON Tray_CreateStatusIcon(COLORREF color) {
 
     Ellipse(hdcMem, 6, 11, 10, 15);
 
-    // Hacer opacos únicamente los píxeles dibujados
     for (int i = 0; i < size * size; i++) {
         if ((pixels[i] & 0x00FFFFFF) != 0) pixels[i] |= 0xFF000000;
     }
@@ -568,6 +532,35 @@ inline void Tray_Minimize(HWND hWnd) {
     ShowWindow(hWnd, SW_HIDE);
 }
 
+inline void Tray_ExpandWindowForLogs(HWND hWnd) {
+    RECT rcWin = {};
+    GetWindowRect(hWnd, &rcWin);
+    int curW = rcWin.right - rcWin.left;
+    int curH = rcWin.bottom - rcWin.top;
+
+    int maxRight = 0;
+    int maxBottom = 0;
+    HWND hChild = GetWindow(hWnd, GW_CHILD);
+    while (hChild) {
+        RECT rcChild = {};
+        GetWindowRect(hChild, &rcChild);
+        MapWindowPoints(HWND_DESKTOP, hWnd, (LPPOINT)&rcChild, 2);
+        if (rcChild.right > maxRight) maxRight = rcChild.right;
+        if (rcChild.bottom > maxBottom) maxBottom = rcChild.bottom;
+        hChild = GetWindow(hChild, GW_HWNDNEXT);
+    }
+
+    RECT rcClient = { 0, 0, (maxRight > 450 ? maxRight + 15 : 600), (maxBottom > 250 ? maxBottom + 15 : 320) };
+    AdjustWindowRectEx(&rcClient, (DWORD)GetWindowLongPtrW(hWnd, GWL_STYLE), GetMenu(hWnd) != NULL, (DWORD)GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
+
+    int targetW = rcClient.right - rcClient.left;
+    int targetH = rcClient.bottom - rcClient.top;
+    if (targetW < curW) targetW = curW;
+    if (targetH < curH) targetH = curH;
+
+    SetWindowPos(hWnd, NULL, 0, 0, targetW, targetH, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+}
+
 inline void Tray_Restore(HWND hWnd) {
     TrayState& t = GetTray();
     KillTimer(hWnd, IDT_TRAY_STATUS);
@@ -577,12 +570,26 @@ inline void Tray_Restore(HWND hWnd) {
     }
     ShowWindow(hWnd, SW_SHOW);
     ShowWindow(hWnd, SW_RESTORE);
+    Tray_ExpandWindowForLogs(hWnd);
     SetForegroundWindow(hWnd);
 }
 
 inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     TrayState& t = GetTray();
 
+    if (msg == WM_TIMER && wParam == IDT_AUTO_START) {
+        KillTimer(hWnd, IDT_AUTO_START);
+        bool running = false;
+        HWND hBtn = Tray_FindActionButton(hWnd, running);
+        if (hBtn && !running && wcslen(t.hs.ssid) > 0) {
+            Tray_ApplyNetworkConfig(hWnd, false);
+            SendMessageW(hBtn, BM_CLICK, 0, 0);
+            Sleep(300);
+            Tray_ApplyNetworkConfig(hWnd, false);
+        }
+        Tray_Minimize(hWnd);
+        return 0;
+    }
     if (msg == WM_TIMER && wParam == IDT_TRAY_STATUS) {
         if (t.inTray) Tray_UpdateIcon(hWnd, false);
         return 0;
@@ -605,8 +612,9 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             POINT pt;
             GetCursorPos(&pt);
             HMENU hMenu = CreatePopupMenu();
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_DISPLAY, L"Display (Mostrar ventana)");
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CONFIG,  L"Configurar Red (IP / DNS)...");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_DISPLAY,  L"Display (Mostrar ventana + Logs)");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CONFIG,   L"Configurar Red (IP / DNS)...");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_ADAPTERS, L"Adapter Options (Conexiones de red)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, hBtn ? MF_STRING : MF_GRAYED, ID_TRAY_TOGGLE, running ? L"Stop Hotspot" : L"Start Hotspot");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
@@ -620,6 +628,8 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 Tray_Restore(hWnd);
             } else if (cmd == ID_TRAY_CONFIG) {
                 Tray_OpenConfigWindow(hWnd);
+            } else if (cmd == ID_TRAY_ADAPTERS) {
+                ShellExecuteW(NULL, L"open", L"ncpa.cpl", NULL, NULL, SW_SHOWNORMAL);
             } else if (cmd == ID_TRAY_TOGGLE && hBtn) {
                 if (!running) {
                     Tray_SyncHotspotFromUI(hWnd);
@@ -663,6 +673,10 @@ inline LRESULT CALLBACK Tray_CbtProc(int nCode, WPARAM wParam, LPARAM lParam) {
             if (!t.uiPopulated) {
                 Tray_PushHotspotToUI(hWnd);
                 t.uiPopulated = true;
+                if (t.cmdStartFlag || t.hs.autoStart) {
+                    Tray_Minimize(hWnd);
+                    SetTimer(hWnd, IDT_AUTO_START, 350, NULL);
+                }
             }
             UnhookWindowsHookEx(t.hook);
             t.hook = NULL;
