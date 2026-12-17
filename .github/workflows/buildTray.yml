@@ -1,0 +1,40 @@
+name: Build NoInternetHotspotTray
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Descargar codigo fuente
+        uses: actions/checkout@v4
+
+      - name: Inyectar TrayAddon en tiempo de compilacion
+        shell: pwsh
+        run: |
+          $file = "Main.cpp"
+          $content = Get-Content $file -Raw
+          
+          # 1. Añadir cabecera al principio
+          $content = "#include `"Tray/TrayAddon.h`"`r`n" + $content
+          
+          # 2. Enganchar la ventana justo despues de ShowWindow(variable, ...)
+          $content = $content -replace '(ShowWindow\s*\(\s*([a-zA-Z0-9_]+)\s*,[^;]+\);)', "`$1`r`n    Tray_Attach(`$2);"
+          
+          Set-Content $file $content -Encoding UTF8
+
+      - name: Configurar MSBuild
+        uses: microsoft/setup-msbuild@v2
+
+      - name: Compilar en Release x64
+        run: msbuild NoInternetHotspot.sln /p:Configuration=Release /p:Platform=x64
+
+      - name: Subir ejecutable compilado
+        uses: actions/upload-artifact@v4
+        with:
+          name: NoInternetHotspotTray-x64
+          path: x64/Release/NoInternetHotspot.exe
