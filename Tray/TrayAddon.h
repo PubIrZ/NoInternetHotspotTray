@@ -38,22 +38,24 @@
 #define ID_TRAY_ADAPTERS 2005
 #define ID_TRAY_EXIT     2006
 
-#define IDC_EDIT_IP      3001
-#define IDC_EDIT_MASK    3002
-#define IDC_EDIT_DNS     3003
-#define IDC_EDIT_ADAPTER 3004
-#define IDC_COMBO_SHARE   3005
-#define IDC_CHK_AUTO     3006
+#define IDC_EDIT_IP          3001
+#define IDC_EDIT_MASK        3002
+#define IDC_EDIT_DNS         3003
+#define IDC_EDIT_DNS_ALT     3010
+#define IDC_EDIT_ADAPTER     3004
+#define IDC_COMBO_SHARE      3005
+#define IDC_CHK_AUTO         3006
 #define IDC_CHK_AUTOSHARE    3007
-#define IDC_BTN_SAVE     3008
-#define IDC_BTN_CANCEL   3009
+#define IDC_BTN_SAVE         3008
+#define IDC_BTN_CANCEL       3009
 
 struct NetConfig {
     wchar_t ip[64]            = L"192.168.137.1";
     wchar_t mask[64]          = L"255.255.255.0";
     wchar_t dns[64]           = L"8.8.8.8";
-    wchar_t adapter[128]      = L"Conexi\u00F3n de \u00E1rea local* 12";
-    wchar_t shareAdapter[128]= L"";
+    wchar_t dnsAlt[64]        = L"8.8.4.4";
+    wchar_t adapter[128]      = L"Wifi Hotspot";
+    wchar_t shareAdapter[128] = L"";
     int autoShare             = 0;
 };
 
@@ -231,6 +233,7 @@ inline void Tray_LoadConfig() {
     GetPrivateProfileStringW(L"Network", L"IP", L"192.168.137.1", t.cfg.ip, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"Mask", L"255.255.255.0", t.cfg.mask, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"DNS", L"8.8.8.8", t.cfg.dns, 64, ini.c_str());
+    GetPrivateProfileStringW(L"Network", L"DNSAlt", L"8.8.4.4", t.cfg.dnsAlt, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"Adapter", L"Conexi\u00F3n de \u00E1rea local* 12", t.cfg.adapter, 128, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"shareAdapter", L"", t.cfg.shareAdapter, 128, ini.c_str());
     t.cfg.autoShare = GetPrivateProfileIntW(L"Network", L"AutoShare", 0, ini.c_str());
@@ -283,6 +286,7 @@ inline void Tray_SaveConfig() {
     WritePrivateProfileStringW(L"Network", L"IP", t.cfg.ip, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"Mask", t.cfg.mask, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"DNS", t.cfg.dns, ini.c_str());
+    WritePrivateProfileStringW(L"Network", L"DNSAlt", t.cfg.dnsAlt, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"Adapter", t.cfg.adapter, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"shareAdapter", t.cfg.shareAdapter, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"AutoShare", t.cfg.autoShare ? L"1" : L"0", ini.c_str());
@@ -362,7 +366,7 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
                                     //NcFreeNetconProperties(pProps);
                                     if (pProps->pszwName) CoTaskMemFree(pProps->pszwName);
                                     if (pProps->pszwDeviceName) CoTaskMemFree(pProps->pszwDeviceName);
-                                    CoTaskMemFree(pProps);
+                                    CoTaskMemFree(pProps);														  
                                 }
                                 pNetConn->Release();
                             }
@@ -430,7 +434,21 @@ inline void Tray_RestartIcsServiceNative() {
     CloseServiceHandle(hSCM);
 }
 
-inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t* ip, const wchar_t* mask, const wchar_t* dns) {
+inline void Tray_RunHiddenCmd(const std::wstring& cmdLine) {
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    std::wstring cmd = cmdLine;
+    if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
+        WaitForSingleObject(pi.hProcess, 4000);
+        CloseHandle(pi.hProcess);
+        CloseHandle(pi.hThread);
+    }
+}
+
+inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t* ip, const wchar_t* mask, const wchar_t* dns, const wchar_t* dnsAlt) {
     if (!adapterName || wcslen(adapterName) == 0) return;
 
     HRESULT hr = CoInitializeEx(0, COINIT_MULTITHREADED);
@@ -487,16 +505,26 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
                                 pInStatic->Release();
                             }
 
-                            if (dns && wcslen(dns) > 0) {
+                            bool hasDns1 = (dns && wcslen(dns) > 0);
+                            bool hasDns2 = (dnsAlt && wcslen(dnsAlt) > 0);
+                            if (hasDns1 || hasDns2) {
                                 IWbemClassObject* pInDns = NULL;
                                 if (SUCCEEDED(pClass->GetMethod(L"SetDNSServerSearchOrder", 0, &pInDns, NULL)) && pInDns) {
                                     IWbemClassObject* pInstDns = NULL;
                                     pInDns->SpawnInstance(0, &pInstDns);
 
-                                    SAFEARRAY* saDns = SafeArrayCreateVector(VT_BSTR, 0, 1);
+                                    ULONG count = (hasDns1 && hasDns2) ? 2 : 1;
+                                    SAFEARRAY* saDns = SafeArrayCreateVector(VT_BSTR, 0, count);
                                     LONG idx = 0;
-                                    BSTR bDns = SysAllocString(dns);
-                                    SafeArrayPutElement(saDns, &idx, bDns);
+                                    if (hasDns1) {
+                                        BSTR bDns1 = SysAllocString(dns);
+                                        SafeArrayPutElement(saDns, &idx, bDns1);
+                                        idx++;
+                                    }
+                                    if (hasDns2) {
+                                        BSTR bDns2 = SysAllocString(dnsAlt);
+                                        SafeArrayPutElement(saDns, &idx, bDns2);
+                                    }
 
                                     VARIANT vDns;
                                     vDns.vt = VT_ARRAY | VT_BSTR;
@@ -527,6 +555,16 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
     if (didInit) {
         CoUninitialize();
     }
+
+    std::wstring name(adapterName);
+    if (dns && wcslen(dns) > 0) {
+        Tray_RunHiddenCmd(L"netsh interface ip set dns name=\"" + name + L"\" source=static addr=" + std::wstring(dns) + L" register=primary");
+        if (dnsAlt && wcslen(dnsAlt) > 0) {
+            Tray_RunHiddenCmd(L"netsh interface ip add dns name=\"" + name + L"\" addr=" + std::wstring(dnsAlt) + L" index=2");
+        }
+    } else {
+        Tray_RunHiddenCmd(L"netsh interface ip set dns name=\"" + name + L"\" source=dhcp");
+    }
 }
 
 //6
@@ -551,7 +589,7 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     RegCloseKey(hKey);
 
     Tray_RestartIcsServiceNative();
-    Tray_SetAdapterIpWmiNative(t.cfg.adapter, t.cfg.ip, t.cfg.mask, t.cfg.dns);
+    Tray_SetAdapterIpWmiNative(t.cfg.adapter, t.cfg.ip, t.cfg.mask, t.cfg.dns, t.cfg.dnsAlt);
 
     if (showMsg) {
         MessageBoxW(hOwner, L"Configuraci\u00F3n de red aplicada de forma nativa.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
@@ -582,14 +620,17 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
         addLabel(L"M\u00E1scara de subred:", 48);
         addEdit(t.cfg.mask, 48, IDC_EDIT_MASK);
 
-        addLabel(L"Servidor DNS:", 81);
+        addLabel(L"DNS Primario:", 81);
         addEdit(t.cfg.dns, 81, IDC_EDIT_DNS);
 
-        addLabel(L"Adaptador Hotspot:", 114);
-        addEdit(t.cfg.adapter, 114, IDC_EDIT_ADAPTER);
+        addLabel(L"DNS Alternativo:", 114);
+        addEdit(t.cfg.dnsAlt, 114, IDC_EDIT_DNS_ALT);
 
-        addLabel(L"Internet (Share):", 147);
-        HWND hCmb = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 150, 146, 210, 140, hDlg, (HMENU)IDC_COMBO_SHARE, NULL, NULL);
+        addLabel(L"Adaptador Hotspot:", 147);
+        addEdit(t.cfg.adapter, 147, IDC_EDIT_ADAPTER);
+
+        addLabel(L"Internet (Share):", 180);
+        HWND hCmb = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, 150, 179, 210, 180, hDlg, (HMENU)IDC_COMBO_SHARE, NULL, NULL);
         SendMessageW(hCmb, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         std::vector<std::wstring> adapters = Tray_GetNetworkAdapters();
@@ -603,17 +644,18 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
         if (selIdx >= 0) {
             SendMessageW(hCmb, CB_SETCURSEL, selIdx, 0);
         }
+        SetWindowTextW(hCmb, t.cfg.shareAdapter);
 
-        HWND hChkAuto = CreateWindowW(L"BUTTON", L"Auto-Start (Encender Wi-Fi y minimizar al abrir)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 182, 345, 22, hDlg, (HMENU)IDC_CHK_AUTO, NULL, NULL);
+        HWND hChkAuto = CreateWindowW(L"BUTTON", L"Auto-Start (Encender Wi-Fi y minimizar al abrir)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 215, 345, 22, hDlg, (HMENU)IDC_CHK_AUTO, NULL, NULL);
         SendMessageW(hChkAuto, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hChkAuto, BM_SETCHECK, t.hs.autoStart ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        HWND hChkShare = CreateWindowW(L"BUTTON", L"Auto-Share (Activar compartir Internet al arrancar)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 208, 345, 22, hDlg, (HMENU)IDC_CHK_AUTOSHARE, NULL, NULL);
+        HWND hChkShare = CreateWindowW(L"BUTTON", L"Auto-Share (Activar compartir Internet al arrancar)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 241, 345, 22, hDlg, (HMENU)IDC_CHK_AUTOSHARE, NULL, NULL);
         SendMessageW(hChkShare, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hChkShare, BM_SETCHECK, t.cfg.autoShare ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 150, 242, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
-        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 275, 242, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
+        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 150, 275, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
+        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 275, 275, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
         SendMessageW(hBtnSave, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
         return 0;
@@ -624,13 +666,9 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             GetDlgItemTextW(hDlg, IDC_EDIT_IP, t.cfg.ip, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_MASK, t.cfg.mask, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_DNS, t.cfg.dns, 64);
+            GetDlgItemTextW(hDlg, IDC_EDIT_DNS_ALT, t.cfg.dnsAlt, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
-
-            HWND hCmb = GetDlgItem(hDlg, IDC_COMBO_SHARE);
-            int idx = (int)SendMessageW(hCmb, CB_GETCURSEL, 0, 0);
-            if (idx != CB_ERR) {
-                SendMessageW(hCmb, CB_GETLBTEXT, idx, (LPARAM)t.cfg.shareAdapter);
-            }
+            GetDlgItemTextW(hDlg, IDC_COMBO_SHARE, t.cfg.shareAdapter, 128);
 
             t.hs.autoStart = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTO, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
             t.cfg.autoShare = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTOSHARE, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
@@ -666,7 +704,7 @@ inline void Tray_OpenConfigWindow(HWND hParent) {
     }
 
     HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuraci\u00F3n de Red Hotspot",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 390, 320, hParent, NULL, GetModuleHandleW(NULL), NULL);
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 390, 355, hParent, NULL, GetModuleHandleW(NULL), NULL);
     ShowWindow(hDlg, SW_SHOW);
     UpdateWindow(hDlg);
 }
