@@ -1,4 +1,9 @@
 #pragma once
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <winsock2.h>
+#include <ws2tcpip.h>
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
@@ -6,10 +11,11 @@
 #include <iphlpapi.h>
 #include <wbemidl.h>
 #include <comdef.h>
+#include <gdiplus.h>
 #include <string>
 #include <vector>
-#include <gdiplus.h>
 
+#pragma comment(lib, "ws2_32.lib")
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
@@ -18,6 +24,7 @@
 #pragma comment(lib, "ole32.lib")
 #pragma comment(lib, "oleaut32.lib")
 #pragma comment(lib, "gdiplus.lib")
+
 
 #define WM_TRAYICON (WM_USER + 101)
 #define IDT_TRAY_STATUS 1001
@@ -280,46 +287,8 @@ inline void Tray_SaveConfig() {
     WritePrivateProfileStringW(L"Network", L"shareAdapter", t.cfg.shareAdapter, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"AutoShare", t.cfg.autoShare ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Hotspot", L"AutoStart", t.hs.autoStart ? L"1" : L"0", ini.c_str());
-									   
- 
-
-   
-					
-				   
-				   
-									
-								 
-									
-
-													
-						 
-																								
-								 
-																			
-								  
-															   
-																			  
-		 
-							
-	 
- 
 
     Tray_SyncHotspotFromUI(t.hMainWnd);
-																	
-					  
-
-																										
-			   
-								   
-															
-									  
-																									  
-					   
-		 
-									 
-								 
-	 
-							 
 }
 
 //4
@@ -331,7 +300,6 @@ inline std::vector<std::wstring> Tray_GetNetworkAdapters() {
     if (pAddresses && GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, pAddresses, &outBufLen) == NO_ERROR) {
         for (PIP_ADAPTER_ADDRESSES pCurr = pAddresses; pCurr != NULL; pCurr = pCurr->Next) {
             if (pCurr->IfType != IF_TYPE_SOFTWARE_LOOPBACK && pCurr->FriendlyName) {
-																			 
                 list.push_back(pCurr->FriendlyName);
             }
         }
@@ -343,7 +311,6 @@ inline std::vector<std::wstring> Tray_GetNetworkAdapters() {
     return list;
 }
 
-																												 
 inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = false) {
     TrayState& t = GetTray();
     if (wcslen(t.cfg.shareAdapter) == 0 || wcslen(t.cfg.adapter) == 0) {
@@ -360,20 +327,12 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
 
     INetSharingManager* pNSM = NULL;
     if (SUCCEEDED(CoCreateInstance(__uuidof(NetSharingManager), NULL, CLSCTX_ALL, __uuidof(INetSharingManager), (void**)&pNSM)) && pNSM) {
-											   
-											   
-										
         INetSharingEveryConnectionCollection* pEnumColl = NULL;
         if (SUCCEEDED(pNSM->get_EnumEveryConnection(&pEnumColl)) && pEnumColl) {
             IUnknown* pUnkEnum = NULL;
-										   
             if (SUCCEEDED(pEnumColl->get__NewEnum(&pUnkEnum)) && pUnkEnum) {
                 IEnumVARIANT* pEnumVar = NULL;
                 if (SUCCEEDED(pUnkEnum->QueryInterface(__uuidof(IEnumVARIANT), (void**)&pEnumVar)) && pEnumVar) {
-									
-				 
-
-							
                     VARIANT var;
                     VariantInit(&var);
 
@@ -390,7 +349,6 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
                                                 okPublic = SUCCEEDED(pShareCfg->EnableSharing(ICSSHARINGTYPE_PUBLIC));
                                             } else {
                                                 okPublic = SUCCEEDED(pShareCfg->DisableSharing());
-														  
                                             }
                                         } else if (_wcsicmp(pProps->pszwName, t.cfg.adapter) == 0) {
                                             if (enable) {
@@ -527,9 +485,6 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
                             }
 
                             if (dns && wcslen(dns) > 0) {
-
-
-
                                 IWbemClassObject* pInDns = NULL;
                                 if (SUCCEEDED(pClass->GetMethod(L"SetDNSServerSearchOrder", 0, &pInDns, NULL)) && pInDns) {
                                     IWbemClassObject* pInstDns = NULL;
@@ -565,8 +520,6 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
         }
         pLoc->Release();
     }
-							  
- 
 
     if (didInit) {
         CoUninitialize();
@@ -681,9 +634,6 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
 
             Tray_SaveConfig();
             Tray_ApplyNetworkConfig(hDlg, true);
-												 
-														   
-			 
             DestroyWindow(hDlg);
             return 0;
         }
