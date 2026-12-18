@@ -23,8 +23,9 @@
 #define IDC_EDIT_MASK    3002
 #define IDC_EDIT_DNS     3003
 #define IDC_EDIT_ADAPTER 3004
-#define IDC_BTN_SAVE     3005
-#define IDC_BTN_CANCEL   3006
+#define IDC_CHK_AUTO     3005
+#define IDC_BTN_SAVE     3006
+#define IDC_BTN_CANCEL   3007
 
 struct NetConfig {
     wchar_t ip[64]       = L"192.168.73.1";
@@ -40,6 +41,13 @@ struct HotspotConfig {
     int autoStart         = 0;
 };
 
+struct WinGeom {
+    int x = CW_USEDEFAULT;
+    int y = CW_USEDEFAULT;
+    int w = 0;
+    int h = 0;
+};
+
 struct TrayState {
     NOTIFYICONDATAW nid = {};
     HHOOK hook = NULL;
@@ -52,6 +60,7 @@ struct TrayState {
     HICON iconRed = NULL;
     NetConfig cfg;
     HotspotConfig hs;
+    WinGeom geom;
     HWND hMainWnd = NULL;
 };
 
@@ -69,9 +78,9 @@ inline std::wstring Tray_GetIniPath() {
     return s + L"NoInternetHotspotTray.ini";
 }
 
-inline void Tray_FindControls(HWND hWnd, std::vector<HWND>& edits, std::vector<HWND>& checks) {
+inline void Tray_FindControls(HWND hWnd, std::vector<HWND>& edits, HWND& outAutoAcceptChk) {
     edits.clear();
-    checks.clear();
+    outAutoAcceptChk = NULL;
     HWND hChild = GetWindow(hWnd, GW_CHILD);
     while (hChild) {
         wchar_t cls[64] = {};
@@ -79,9 +88,10 @@ inline void Tray_FindControls(HWND hWnd, std::vector<HWND>& edits, std::vector<H
         if (_wcsicmp(cls, L"Edit") == 0) {
             edits.push_back(hChild);
         } else if (_wcsicmp(cls, L"Button") == 0) {
-            LONG style = GetWindowLongW(hChild, GWL_STYLE);
-            if ((style & BS_AUTOCHECKBOX) == BS_AUTOCHECKBOX || (style & BS_CHECKBOX) == BS_CHECKBOX) {
-                checks.push_back(hChild);
+            wchar_t txt[64] = {};
+            GetWindowTextW(hChild, txt, 64);
+            if (wcsstr(txt, L"Auto-accept") != NULL) {
+                outAutoAcceptChk = hChild;
             }
         }
         hChild = GetWindow(hChild, GW_HWNDNEXT);
@@ -93,25 +103,47 @@ inline void Tray_PushHotspotToUI(HWND hWnd) {
     TrayState& t = GetTray();
     if (wcslen(t.hs.ssid) == 0) return;
 
-    std::vector<HWND> edits, checks;
-    Tray_FindControls(hWnd, edits, checks);
+    std::vector<HWND> edits;
+    HWND hAutoAccept = NULL;
+    Tray_FindControls(hWnd, edits, hAutoAccept);
 
     if (edits.size() >= 1) SetWindowTextW(edits[0], t.hs.ssid);
     if (edits.size() >= 2) SetWindowTextW(edits[1], t.hs.password);
-    if (checks.size() >= 1) SendMessageW(checks[0], BM_SETCHECK, t.hs.autoAccept ? BST_CHECKED : BST_UNCHECKED, 0);
-    if (checks.size() >= 2) SendMessageW(checks[1], BM_SETCHECK, (t.hs.autoStart || t.cmdStartFlag) ? BST_CHECKED : BST_UNCHECKED, 0);
+    if (hAutoAccept) SendMessageW(hAutoAccept, BM_SETCHECK, t.hs.autoAccept ? BST_CHECKED : BST_UNCHECKED, 0);
+}
+
+inline void Tray_SaveWindowGeometry(HWND hWnd) {
+    if (!hWnd || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return;
+    RECT rc = {};
+    if (GetWindowRect(hWnd, &rc)) {
+        int w = rc.right - rc.left;
+        int h = rc.bottom - rc.top;
+        if (w > 200 && h > 150) {
+            TrayState& t = GetTray();
+            t.geom.x = rc.left;
+            t.geom.y = rc.top;
+            t.geom.w = w;
+            t.geom.h = h;
+
+            std::wstring ini = Tray_GetIniPath();
+            WritePrivateProfileStringW(L"Window", L"X", std::to_wstring(t.geom.x).c_str(), ini.c_str());
+            WritePrivateProfileStringW(L"Window", L"Y", std::to_wstring(t.geom.y).c_str(), ini.c_str());
+            WritePrivateProfileStringW(L"Window", L"Width", std::to_wstring(t.geom.w).c_str(), ini.c_str());
+            WritePrivateProfileStringW(L"Window", L"Height", std::to_wstring(t.geom.h).c_str(), ini.c_str());
+        }
+    }
 }
 
 inline void Tray_SyncHotspotFromUI(HWND hWnd) {
     if (!hWnd) return;
     TrayState& t = GetTray();
-    std::vector<HWND> edits, checks;
-    Tray_FindControls(hWnd, edits, checks);
+    std::vector<HWND> edits;
+    HWND hAutoAccept = NULL;
+    Tray_FindControls(hWnd, edits, hAutoAccept);
 
     if (edits.size() >= 1) GetWindowTextW(edits[0], t.hs.ssid, 128);
     if (edits.size() >= 2) GetWindowTextW(edits[1], t.hs.password, 128);
-    if (checks.size() >= 1) t.hs.autoAccept = (SendMessageW(checks[0], BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-    if (checks.size() >= 2) t.hs.autoStart  = (SendMessageW(checks[1], BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (hAutoAccept) t.hs.autoAccept = (SendMessageW(hAutoAccept, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 
     std::wstring ini = Tray_GetIniPath();
     if (wcslen(t.hs.ssid) > 0) {
@@ -120,6 +152,7 @@ inline void Tray_SyncHotspotFromUI(HWND hWnd) {
         WritePrivateProfileStringW(L"Hotspot", L"AutoAccept", t.hs.autoAccept ? L"1" : L"0", ini.c_str());
         WritePrivateProfileStringW(L"Hotspot", L"AutoStart", t.hs.autoStart ? L"1" : L"0", ini.c_str());
     }
+    Tray_SaveWindowGeometry(hWnd);
 }
 
 inline void Tray_CleanAppRegistry() {
@@ -139,6 +172,11 @@ inline void Tray_LoadConfig() {
     GetPrivateProfileStringW(L"Hotspot", L"Password", L"", t.hs.password, 128, ini.c_str());
     t.hs.autoAccept = GetPrivateProfileIntW(L"Hotspot", L"AutoAccept", 1, ini.c_str());
     t.hs.autoStart  = GetPrivateProfileIntW(L"Hotspot", L"AutoStart", 0, ini.c_str());
+
+    t.geom.x = GetPrivateProfileIntW(L"Window", L"X", CW_USEDEFAULT, ini.c_str());
+    t.geom.y = GetPrivateProfileIntW(L"Window", L"Y", CW_USEDEFAULT, ini.c_str());
+    t.geom.w = GetPrivateProfileIntW(L"Window", L"Width", 0, ini.c_str());
+    t.geom.h = GetPrivateProfileIntW(L"Window", L"Height", 0, ini.c_str());
 
     int argc = 0;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -177,6 +215,7 @@ inline void Tray_SaveConfig() {
     WritePrivateProfileStringW(L"Network", L"Mask", t.cfg.mask, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"DNS", t.cfg.dns, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"Adapter", t.cfg.adapter, ini.c_str());
+    WritePrivateProfileStringW(L"Hotspot", L"AutoStart", t.hs.autoStart ? L"1" : L"0", ini.c_str());
     Tray_SyncHotspotFromUI(t.hMainWnd);
 }
 
@@ -367,8 +406,12 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
         addLabel(L"Nombre Adaptador:", 114);
         addEdit(t.cfg.adapter, 114, IDC_EDIT_ADAPTER);
 
-        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 140, 155, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
-        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 265, 155, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
+        HWND hChkAuto = CreateWindowW(L"BUTTON", L"Auto-Start (Encender Wi-Fi y minimizar al abrir)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 148, 335, 22, hDlg, (HMENU)IDC_CHK_AUTO, NULL, NULL);
+        SendMessageW(hChkAuto, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessageW(hChkAuto, BM_SETCHECK, t.hs.autoStart ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 140, 182, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
+        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 265, 182, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
         SendMessageW(hBtnSave, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
         return 0;
@@ -379,6 +422,7 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             GetDlgItemTextW(hDlg, IDC_EDIT_MASK, t.cfg.mask, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_DNS, t.cfg.dns, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
+            t.hs.autoStart = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTO, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
             Tray_SaveConfig();
             Tray_ApplyNetworkConfig(hDlg, true);
             DestroyWindow(hDlg);
@@ -409,7 +453,7 @@ inline void Tray_OpenConfigWindow(HWND hParent) {
     }
 
     HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuraci\u00F3n de Red Hotspot",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 380, 235, hParent, NULL, GetModuleHandleW(NULL), NULL);
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 380, 260, hParent, NULL, GetModuleHandleW(NULL), NULL);
     ShowWindow(hDlg, SW_SHOW);
     UpdateWindow(hDlg);
 }
@@ -532,33 +576,40 @@ inline void Tray_Minimize(HWND hWnd) {
     ShowWindow(hWnd, SW_HIDE);
 }
 
-inline void Tray_ExpandWindowForLogs(HWND hWnd) {
+inline void Tray_ApplyWindowGeometry(HWND hWnd) {
+    TrayState& t = GetTray();
+
+    // Si el usuario ya redimensionó/movió la ventana antes, respetar sus medidas exactas
+    if (t.geom.w > 200 && t.geom.h > 150) {
+        UINT flags = SWP_NOZORDER | SWP_FRAMECHANGED;
+        if (t.geom.x == CW_USEDEFAULT || t.geom.y == CW_USEDEFAULT) flags |= SWP_NOMOVE;
+        SetWindowPos(hWnd, NULL, t.geom.x, t.geom.y, t.geom.w, t.geom.h, flags);
+        return;
+    }
+
+    // Primera apertura: expandir SOLO en horizontal manteniendo la altura original
     RECT rcWin = {};
     GetWindowRect(hWnd, &rcWin);
     int curW = rcWin.right - rcWin.left;
     int curH = rcWin.bottom - rcWin.top;
 
     int maxRight = 0;
-    int maxBottom = 0;
     HWND hChild = GetWindow(hWnd, GW_CHILD);
     while (hChild) {
         RECT rcChild = {};
         GetWindowRect(hChild, &rcChild);
         MapWindowPoints(HWND_DESKTOP, hWnd, (LPPOINT)&rcChild, 2);
         if (rcChild.right > maxRight) maxRight = rcChild.right;
-        if (rcChild.bottom > maxBottom) maxBottom = rcChild.bottom;
         hChild = GetWindow(hChild, GW_HWNDNEXT);
     }
 
-    RECT rcClient = { 0, 0, (maxRight > 450 ? maxRight + 15 : 600), (maxBottom > 250 ? maxBottom + 15 : 320) };
+    RECT rcClient = { 0, 0, (maxRight > 450 ? maxRight + 15 : 880), 100 };
     AdjustWindowRectEx(&rcClient, (DWORD)GetWindowLongPtrW(hWnd, GWL_STYLE), GetMenu(hWnd) != NULL, (DWORD)GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
 
     int targetW = rcClient.right - rcClient.left;
-    int targetH = rcClient.bottom - rcClient.top;
     if (targetW < curW) targetW = curW;
-    if (targetH < curH) targetH = curH;
 
-    SetWindowPos(hWnd, NULL, 0, 0, targetW, targetH, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    SetWindowPos(hWnd, NULL, 0, 0, targetW, curH, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
 }
 
 inline void Tray_Restore(HWND hWnd) {
@@ -570,13 +621,17 @@ inline void Tray_Restore(HWND hWnd) {
     }
     ShowWindow(hWnd, SW_SHOW);
     ShowWindow(hWnd, SW_RESTORE);
-    Tray_ExpandWindowForLogs(hWnd);
+    Tray_ApplyWindowGeometry(hWnd);
     SetForegroundWindow(hWnd);
 }
 
 inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     TrayState& t = GetTray();
 
+    if (msg == WM_EXITSIZEMOVE) {
+        Tray_SaveWindowGeometry(hWnd);
+        return 0;
+    }
     if (msg == WM_TIMER && wParam == IDT_AUTO_START) {
         KillTimer(hWnd, IDT_AUTO_START);
         bool running = false;
@@ -629,7 +684,7 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             } else if (cmd == ID_TRAY_CONFIG) {
                 Tray_OpenConfigWindow(hWnd);
             } else if (cmd == ID_TRAY_ADAPTERS) {
-                ShellExecuteW(NULL, L"open", L"ncpa.cpl", NULL, NULL, SW_SHOWNORMAL);
+                ShellExecuteW(NULL, L"open", L"control.exe", L"ncpa.cpl", NULL, SW_SHOWNORMAL);
             } else if (cmd == ID_TRAY_TOGGLE && hBtn) {
                 if (!running) {
                     Tray_SyncHotspotFromUI(hWnd);
@@ -689,4 +744,3 @@ inline void Tray_InstallHook() {
     Tray_LoadConfig();
     GetTray().hook = SetWindowsHookExW(WH_CBT, Tray_CbtProc, NULL, GetCurrentThreadId());
 }
-
