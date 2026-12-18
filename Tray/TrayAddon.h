@@ -2,36 +2,52 @@
 #include <windows.h>
 #include <shellapi.h>
 #include <commctrl.h>
+#include <netcon.h>
+#include <iphlpapi.h>
+#include <wbemidl.h>
+#include <comdef.h>
 #include <string>
 #include <vector>
+#include <gdiplus.h>
 
 #pragma comment(lib, "comctl32.lib")
 #pragma comment(lib, "advapi32.lib")
 #pragma comment(lib, "shell32.lib")
+#pragma comment(lib, "iphlpapi.lib")
+#pragma comment(lib, "wbemuuid.lib")
+#pragma comment(lib, "ole32.lib")
+#pragma comment(lib, "oleaut32.lib")
+#pragma comment(lib, "gdiplus.lib")
 
 #define WM_TRAYICON (WM_USER + 101)
 #define IDT_TRAY_STATUS 1001
 #define IDT_AUTO_START  1002
+#define IDT_INIT_GEOM   1003
 
 #define ID_TRAY_DISPLAY  2001
 #define ID_TRAY_TOGGLE   2002
-#define ID_TRAY_CONFIG   2003
-#define ID_TRAY_ADAPTERS 2004
-#define ID_TRAY_EXIT     2005
+#define ID_TRAY_SHARE    2003
+#define ID_TRAY_CONFIG   2004
+#define ID_TRAY_ADAPTERS 2005
+#define ID_TRAY_EXIT     2006
 
 #define IDC_EDIT_IP      3001
 #define IDC_EDIT_MASK    3002
 #define IDC_EDIT_DNS     3003
 #define IDC_EDIT_ADAPTER 3004
-#define IDC_CHK_AUTO     3005
-#define IDC_BTN_SAVE     3006
-#define IDC_BTN_CANCEL   3007
+#define IDC_COMBO_SHARE   3005
+#define IDC_CHK_AUTO     3006
+#define IDC_CHK_AUTOSHARE    3007
+#define IDC_BTN_SAVE     3008
+#define IDC_BTN_CANCEL   3009
 
 struct NetConfig {
-    wchar_t ip[64]       = L"192.168.73.1";
-    wchar_t mask[64]     = L"255.255.255.0";
-    wchar_t dns[64]      = L"8.8.8.8";
-    wchar_t adapter[128] = L"Conexi\u00F3n de \u00E1rea local* 12";
+    wchar_t ip[64]            = L"192.168.137.1";
+    wchar_t mask[64]          = L"255.255.255.0";
+    wchar_t dns[64]           = L"8.8.8.8";
+    wchar_t adapter[128]      = L"Conexi\u00F3n de \u00E1rea local* 12";
+    wchar_t shareAdapter[128]= L"";
+    int autoShare             = 0;
 };
 
 struct HotspotConfig {
@@ -54,6 +70,7 @@ struct TrayState {
     HHOOK hook = NULL;
     bool exiting = false;
     bool isRunning = false;
+    bool isSharing = false;
     bool inTray = false;
     bool uiPopulated = false;
     bool cmdStartFlag = false;
@@ -74,19 +91,25 @@ inline std::wstring Tray_GetIniPath() {
     wchar_t path[MAX_PATH] = {};
     GetModuleFileNameW(NULL, path, MAX_PATH);
     std::wstring s(path);
-    size_t pos = s.find_last_of(L"\\/");
-    if (pos != std::wstring::npos) s = s.substr(0, pos + 1);
-    return s + L"NoInternetHotspotTray.ini";
+    size_t dotPos = s.find_last_of(L'.');
+    size_t slashPos = s.find_last_of(L"\\/");
+    if (dotPos != std::wstring::npos && (slashPos == std::wstring::npos || dotPos > slashPos)) {
+        return s.substr(0, dotPos) + L".ini";
+    }
+    return s + L".ini";
 }
 
+//2
 inline void Tray_FindControls(HWND hWnd, std::vector<HWND>& edits, HWND& outAutoAcceptChk, HWND& outHideChk) {
     edits.clear();
     outAutoAcceptChk = NULL;
     outHideChk = NULL;
+
     HWND hChild = GetWindow(hWnd, GW_CHILD);
     while (hChild) {
         wchar_t cls[64] = {};
         GetClassNameW(hChild, cls, 64);
+
         if (_wcsicmp(cls, L"Edit") == 0) {
             edits.push_back(hChild);
         } else if (_wcsicmp(cls, L"Button") == 0) {
@@ -112,12 +135,18 @@ inline void Tray_PushHotspotToUI(HWND hWnd) {
     Tray_FindControls(hWnd, edits, hAutoAccept, hHide);
 
     if (wcslen(t.hs.ssid) > 0) {
-        if (edits.size() >= 1) SetWindowTextW(edits[0], t.hs.ssid);
-        if (edits.size() >= 2) SetWindowTextW(edits[1], t.hs.password);
+        if (edits.size() >= 1) {
+            SetWindowTextW(edits[0], t.hs.ssid);
+        }
+        if (edits.size() >= 2) {
+            SetWindowTextW(edits[1], t.hs.password);
+        }
     }
+
     if (hAutoAccept) {
         SendMessageW(hAutoAccept, BM_SETCHECK, t.hs.autoAccept ? BST_CHECKED : BST_UNCHECKED, 0);
     }
+
     if (hHide) {
         bool curChecked = (SendMessageW(hHide, BM_GETCHECK, 0, 0) == BST_CHECKED);
         bool targetChecked = (t.hs.hidePassword != 0);
@@ -129,6 +158,7 @@ inline void Tray_PushHotspotToUI(HWND hWnd) {
 
 inline void Tray_SaveWindowGeometry(HWND hWnd) {
     if (!hWnd || !IsWindowVisible(hWnd) || IsIconic(hWnd)) return;
+
     RECT rc = {};
     if (GetWindowRect(hWnd, &rc)) {
         int w = rc.right - rc.left;
@@ -152,15 +182,24 @@ inline void Tray_SaveWindowGeometry(HWND hWnd) {
 inline void Tray_SyncHotspotFromUI(HWND hWnd) {
     if (!hWnd) return;
     TrayState& t = GetTray();
+
     std::vector<HWND> edits;
     HWND hAutoAccept = NULL;
     HWND hHide = NULL;
     Tray_FindControls(hWnd, edits, hAutoAccept, hHide);
 
-    if (edits.size() >= 1) GetWindowTextW(edits[0], t.hs.ssid, 128);
-    if (edits.size() >= 2) GetWindowTextW(edits[1], t.hs.password, 128);
-    if (hAutoAccept) t.hs.autoAccept   = (SendMessageW(hAutoAccept, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-    if (hHide)       t.hs.hidePassword = (SendMessageW(hHide, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    if (edits.size() >= 1) {
+        GetWindowTextW(edits[0], t.hs.ssid, 128);
+    }
+    if (edits.size() >= 2) {
+        GetWindowTextW(edits[1], t.hs.password, 128);
+    }
+    if (hAutoAccept) {
+        t.hs.autoAccept = (SendMessageW(hAutoAccept, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
+    if (hHide) {
+        t.hs.hidePassword = (SendMessageW(hHide, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+    }
 
     std::wstring ini = Tray_GetIniPath();
     if (wcslen(t.hs.ssid) > 0) {
@@ -177,14 +216,17 @@ inline void Tray_CleanAppRegistry() {
     RegDeleteTreeW(HKEY_CURRENT_USER, L"Software\\NoInternetHotspot");
 }
 
+//3
 inline void Tray_LoadConfig() {
     TrayState& t = GetTray();
     std::wstring ini = Tray_GetIniPath();
 
-    GetPrivateProfileStringW(L"Network", L"IP", L"192.168.73.1", t.cfg.ip, 64, ini.c_str());
+    GetPrivateProfileStringW(L"Network", L"IP", L"192.168.137.1", t.cfg.ip, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"Mask", L"255.255.255.0", t.cfg.mask, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"DNS", L"8.8.8.8", t.cfg.dns, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"Adapter", L"Conexi\u00F3n de \u00E1rea local* 12", t.cfg.adapter, 128, ini.c_str());
+    GetPrivateProfileStringW(L"Network", L"shareAdapter", L"", t.cfg.shareAdapter, 128, ini.c_str());
+    t.cfg.autoShare = GetPrivateProfileIntW(L"Network", L"AutoShare", 0, ini.c_str());
 
     GetPrivateProfileStringW(L"Hotspot", L"SSID", L"", t.hs.ssid, 128, ini.c_str());
     GetPrivateProfileStringW(L"Hotspot", L"Password", L"", t.hs.password, 128, ini.c_str());
@@ -230,21 +272,170 @@ inline void Tray_LoadConfig() {
 inline void Tray_SaveConfig() {
     TrayState& t = GetTray();
     std::wstring ini = Tray_GetIniPath();
+
     WritePrivateProfileStringW(L"Network", L"IP", t.cfg.ip, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"Mask", t.cfg.mask, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"DNS", t.cfg.dns, ini.c_str());
     WritePrivateProfileStringW(L"Network", L"Adapter", t.cfg.adapter, ini.c_str());
+    WritePrivateProfileStringW(L"Network", L"shareAdapter", t.cfg.shareAdapter, ini.c_str());
+    WritePrivateProfileStringW(L"Network", L"AutoShare", t.cfg.autoShare ? L"1" : L"0", ini.c_str());
     WritePrivateProfileStringW(L"Hotspot", L"AutoStart", t.hs.autoStart ? L"1" : L"0", ini.c_str());
+									   
+ 
+
+   
+					
+				   
+				   
+									
+								 
+									
+
+													
+						 
+																								
+								 
+																			
+								  
+															   
+																			  
+		 
+							
+	 
+ 
+
     Tray_SyncHotspotFromUI(t.hMainWnd);
+																	
+					  
+
+																										
+			   
+								   
+															
+									  
+																									  
+					   
+		 
+									 
+								 
+	 
+							 
 }
 
-//2
-#include <wbemidl.h>
-#include <comdef.h>
-#pragma comment(lib, "wbemuuid.lib")
-#pragma comment(lib, "ole32.lib")
-#pragma comment(lib, "oleaut32.lib")
+//4
+inline std::vector<std::wstring> Tray_GetNetworkAdapters() {
+    std::vector<std::wstring> list;
+    ULONG outBufLen = 15000;
+    PIP_ADAPTER_ADDRESSES pAddresses = (IP_ADAPTER_ADDRESSES*)HeapAlloc(GetProcessHeap(), 0, outBufLen);
 
+    if (pAddresses && GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, pAddresses, &outBufLen) == NO_ERROR) {
+        for (PIP_ADAPTER_ADDRESSES pCurr = pAddresses; pCurr != NULL; pCurr = pCurr->Next) {
+            if (pCurr->IfType != IF_TYPE_SOFTWARE_LOOPBACK && pCurr->FriendlyName) {
+																			 
+                list.push_back(pCurr->FriendlyName);
+            }
+        }
+    }
+
+    if (pAddresses) {
+        HeapFree(GetProcessHeap(), 0, pAddresses);
+    }
+    return list;
+}
+
+																												 
+inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = false) {
+    TrayState& t = GetTray();
+    if (wcslen(t.cfg.shareAdapter) == 0 || wcslen(t.cfg.adapter) == 0) {
+        if (showMsg) {
+            MessageBoxW(hOwner, L"Debes seleccionar el adaptador de Internet y el adaptador Hotspot en Configurar Red.", L"Faltan adaptadores", MB_ICONWARNING | MB_OK);
+        }
+        return false;
+    }
+
+    HRESULT hr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+    bool didInit = SUCCEEDED(hr);
+    bool okPublic = false;
+    bool okPrivate = false;
+
+    INetSharingManager* pNSM = NULL;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetSharingManager), NULL, CLSCTX_ALL, __uuidof(INetSharingManager), (void**)&pNSM)) && pNSM) {
+											   
+											   
+										
+        INetSharingEveryConnectionCollection* pEnumColl = NULL;
+        if (SUCCEEDED(pNSM->get_EnumEveryConnection(&pEnumColl)) && pEnumColl) {
+            IUnknown* pUnkEnum = NULL;
+										   
+            if (SUCCEEDED(pEnumColl->get__NewEnum(&pUnkEnum)) && pUnkEnum) {
+                IEnumVARIANT* pEnumVar = NULL;
+                if (SUCCEEDED(pUnkEnum->QueryInterface(__uuidof(IEnumVARIANT), (void**)&pEnumVar)) && pEnumVar) {
+									
+				 
+
+							
+                    VARIANT var;
+                    VariantInit(&var);
+
+                    while (pEnumVar->Next(1, &var, NULL) == S_OK) {
+                        if (var.vt == VT_UNKNOWN && var.punkVal) {
+                            INetConnection* pNetConn = NULL;
+                            if (SUCCEEDED(var.punkVal->QueryInterface(__uuidof(INetConnection), (void**)&pNetConn)) && pNetConn) {
+                                NETCON_PROPERTIES* pProps = NULL;
+                                if (SUCCEEDED(pNetConn->GetProperties(&pProps)) && pProps) {
+                                    INetSharingConfiguration* pShareCfg = NULL;
+                                    if (SUCCEEDED(pNSM->get_INetSharingConfigurationForINetConnection(pNetConn, &pShareCfg)) && pShareCfg) {
+                                        if (_wcsicmp(pProps->pszwName, t.cfg.shareAdapter) == 0) {
+                                            if (enable) {
+                                                okPublic = SUCCEEDED(pShareCfg->EnableSharing(ICSSHARINGTYPE_PUBLIC));
+                                            } else {
+                                                okPublic = SUCCEEDED(pShareCfg->DisableSharing());
+														  
+                                            }
+                                        } else if (_wcsicmp(pProps->pszwName, t.cfg.adapter) == 0) {
+                                            if (enable) {
+                                                okPrivate = SUCCEEDED(pShareCfg->EnableSharing(ICSSHARINGTYPE_PRIVATE));
+                                            } else {
+                                                okPrivate = SUCCEEDED(pShareCfg->DisableSharing());
+                                            }
+                                        }
+                                        pShareCfg->Release();
+                                    }
+                                    NcFreeNetconProperties(pProps);
+                                }
+                                pNetConn->Release();
+                            }
+                        }
+                        VariantClear(&var);
+                    }
+                    pEnumVar->Release();
+                }
+                pUnkEnum->Release();
+            }
+            pEnumColl->Release();
+        }
+        pNSM->Release();
+    }
+
+    if (didInit) {
+        CoUninitialize();
+    }
+
+    if (okPublic || okPrivate) {
+        t.isSharing = enable;
+    }
+
+    if (showMsg) {
+        if (okPublic && okPrivate) {
+            MessageBoxW(hOwner, enable ? L"Internet Share (ICS) activado correctamente." : L"Internet Share (ICS) detenido.", L"Share ICS", MB_ICONINFORMATION | MB_OK);
+        } else {
+            MessageBoxW(hOwner, L"No se pudo cambiar el estado de Share.\nComprueba que el Hotspot est\u00E9 encendido y ambos nombres de adaptador sean exactos.", L"Aviso Share ICS", MB_ICONWARNING | MB_OK);
+        }
+    }
+    return (okPublic && okPrivate);
+}
+
+//5
 inline void Tray_EnablePrivilege(LPCWSTR privName) {
     HANDLE hToken = NULL;
     if (OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &hToken)) {
@@ -267,7 +458,9 @@ inline void Tray_RestartIcsServiceNative() {
         SERVICE_STATUS status = {};
         ControlService(hSvc, SERVICE_CONTROL_STOP, &status);
         for (int i = 0; i < 20; i++) {
-            if (!QueryServiceStatus(hSvc, &status) || status.dwCurrentState == SERVICE_STOPPED) break;
+            if (!QueryServiceStatus(hSvc, &status) || status.dwCurrentState == SERVICE_STOPPED) {
+                break;
+            }
             Sleep(250);
         }
         StartServiceW(hSvc, 0, NULL);
@@ -316,8 +509,10 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
                                 SafeArrayPutElement(saMask, &idx, bMask);
 
                                 VARIANT vIp, vMask;
-                                vIp.vt = VT_ARRAY | VT_BSTR; vIp.parray = saIp;
-                                vMask.vt = VT_ARRAY | VT_BSTR; vMask.parray = saMask;
+                                vIp.vt = VT_ARRAY | VT_BSTR;
+                                vIp.parray = saIp;
+                                vMask.vt = VT_ARRAY | VT_BSTR;
+                                vMask.parray = saMask;
 
                                 pInstStatic->Put(L"IPAddress", 0, &vIp, 0);
                                 pInstStatic->Put(L"SubnetMask", 0, &vMask, 0);
@@ -332,6 +527,9 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
                             }
 
                             if (dns && wcslen(dns) > 0) {
+
+
+
                                 IWbemClassObject* pInDns = NULL;
                                 if (SUCCEEDED(pClass->GetMethod(L"SetDNSServerSearchOrder", 0, &pInDns, NULL)) && pInDns) {
                                     IWbemClassObject* pInstDns = NULL;
@@ -343,7 +541,8 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
                                     SafeArrayPutElement(saDns, &idx, bDns);
 
                                     VARIANT vDns;
-                                    vDns.vt = VT_ARRAY | VT_BSTR; vDns.parray = saDns;
+                                    vDns.vt = VT_ARRAY | VT_BSTR;
+                                    vDns.parray = saDns;
                                     pInstDns->Put(L"DNSServerSearchOrder", 0, &vDns, 0);
 
                                     IWbemClassObject* pOut = NULL;
@@ -366,10 +565,15 @@ inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t
         }
         pLoc->Release();
     }
-    if (didInit) CoUninitialize();
+							  
+ 
+
+    if (didInit) {
+        CoUninitialize();
+    }
 }
 
-//3
+//6
 inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     TrayState& t = GetTray();
 
@@ -401,15 +605,18 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
 
 inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, LPARAM lParam) {
     TrayState& t = GetTray();
+
     switch (msg) {
     case WM_CREATE: {
         HFONT hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
+
         auto addLabel = [&](const wchar_t* text, int y) {
-            HWND h = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, 15, y + 3, 120, 20, hDlg, NULL, NULL, NULL);
+            HWND h = CreateWindowW(L"STATIC", text, WS_CHILD | WS_VISIBLE, 15, y + 3, 130, 20, hDlg, NULL, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
         };
+
         auto addEdit = [&](const wchar_t* val, int y, int id) {
-            HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", val, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 140, y, 210, 22, hDlg, (HMENU)(INT_PTR)id, NULL, NULL);
+            HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", val, WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 150, y, 210, 22, hDlg, (HMENU)(INT_PTR)id, NULL, NULL);
             SendMessageW(h, WM_SETFONT, (WPARAM)hFont, TRUE);
         };
 
@@ -422,28 +629,61 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
         addLabel(L"Servidor DNS:", 81);
         addEdit(t.cfg.dns, 81, IDC_EDIT_DNS);
 
-        addLabel(L"Nombre Adaptador:", 114);
+        addLabel(L"Adaptador Hotspot:", 114);
         addEdit(t.cfg.adapter, 114, IDC_EDIT_ADAPTER);
 
-        HWND hChkAuto = CreateWindowW(L"BUTTON", L"Auto-Start (Encender Wi-Fi y minimizar al abrir)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 148, 335, 22, hDlg, (HMENU)IDC_CHK_AUTO, NULL, NULL);
+        addLabel(L"Internet (Share):", 147);
+        HWND hCmb = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST | WS_VSCROLL, 150, 146, 210, 140, hDlg, (HMENU)IDC_COMBO_SHARE, NULL, NULL);
+        SendMessageW(hCmb, WM_SETFONT, (WPARAM)hFont, TRUE);
+
+        std::vector<std::wstring> adapters = Tray_GetNetworkAdapters();
+        int selIdx = -1;
+        for (size_t i = 0; i < adapters.size(); i++) {
+            SendMessageW(hCmb, CB_ADDSTRING, 0, (LPARAM)adapters[i].c_str());
+            if (_wcsicmp(adapters[i].c_str(), t.cfg.shareAdapter) == 0) {
+                selIdx = (int)i;
+            }
+        }
+        if (selIdx >= 0) {
+            SendMessageW(hCmb, CB_SETCURSEL, selIdx, 0);
+        }
+
+        HWND hChkAuto = CreateWindowW(L"BUTTON", L"Auto-Start (Encender Wi-Fi y minimizar al abrir)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 182, 345, 22, hDlg, (HMENU)IDC_CHK_AUTO, NULL, NULL);
         SendMessageW(hChkAuto, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hChkAuto, BM_SETCHECK, t.hs.autoStart ? BST_CHECKED : BST_UNCHECKED, 0);
 
-        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 140, 182, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
-        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 265, 182, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
+        HWND hChkShare = CreateWindowW(L"BUTTON", L"Auto-Share (Activar compartir Internet al arrancar)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 208, 345, 22, hDlg, (HMENU)IDC_CHK_AUTOSHARE, NULL, NULL);
+        SendMessageW(hChkShare, WM_SETFONT, (WPARAM)hFont, TRUE);
+        SendMessageW(hChkShare, BM_SETCHECK, t.cfg.autoShare ? BST_CHECKED : BST_UNCHECKED, 0);
+
+        HWND hBtnSave = CreateWindowW(L"BUTTON", L"Guardar y Aplicar", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON, 150, 242, 115, 28, hDlg, (HMENU)IDC_BTN_SAVE, NULL, NULL);
+        HWND hBtnCancel = CreateWindowW(L"BUTTON", L"Cancelar", WS_CHILD | WS_VISIBLE | WS_TABSTOP, 275, 242, 85, 28, hDlg, (HMENU)IDC_BTN_CANCEL, NULL, NULL);
         SendMessageW(hBtnSave, WM_SETFONT, (WPARAM)hFont, TRUE);
         SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFont, TRUE);
         return 0;
     }
+
     case WM_COMMAND:
         if (LOWORD(wParam) == IDC_BTN_SAVE) {
             GetDlgItemTextW(hDlg, IDC_EDIT_IP, t.cfg.ip, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_MASK, t.cfg.mask, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_DNS, t.cfg.dns, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
+
+            HWND hCmb = GetDlgItem(hDlg, IDC_COMBO_SHARE);
+            int idx = (int)SendMessageW(hCmb, CB_GETCURSEL, 0, 0);
+            if (idx != CB_ERR) {
+                SendMessageW(hCmb, CB_GETLBTEXT, idx, (LPARAM)t.cfg.shareAdapter);
+            }
+
             t.hs.autoStart = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTO, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+            t.cfg.autoShare = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTOSHARE, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+
             Tray_SaveConfig();
             Tray_ApplyNetworkConfig(hDlg, true);
+												 
+														   
+			 
             DestroyWindow(hDlg);
             return 0;
         }
@@ -452,6 +692,7 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             return 0;
         }
         break;
+
     case WM_CLOSE:
         DestroyWindow(hDlg);
         return 0;
@@ -472,71 +713,50 @@ inline void Tray_OpenConfigWindow(HWND hParent) {
     }
 
     HWND hDlg = CreateWindowExW(WS_EX_DLGMODALFRAME | WS_EX_TOPMOST, L"TrayNetConfigWnd", L"Configuraci\u00F3n de Red Hotspot",
-        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 380, 260, hParent, NULL, GetModuleHandleW(NULL), NULL);
+        WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU, CW_USEDEFAULT, CW_USEDEFAULT, 390, 320, hParent, NULL, GetModuleHandleW(NULL), NULL);
     ShowWindow(hDlg, SW_SHOW);
     UpdateWindow(hDlg);
 }
 
-//4
+//7
 inline HICON Tray_CreateStatusIcon(COLORREF color) {
-    int size = 16;
-    HDC hdcScreen = GetDC(NULL);
-    HDC hdcMem = CreateCompatibleDC(hdcScreen);
-    
-    BITMAPINFO bmi = {};
-    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bmi.bmiHeader.biWidth = size;
-    bmi.bmiHeader.biHeight = size;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-
-    void* pvBits = NULL;
-    HBITMAP hbmColor = CreateDIBSection(hdcMem, &bmi, DIB_RGB_COLORS, &pvBits, NULL, 0);
-    HBITMAP hbmMask = CreateBitmap(size, size, 1, 1, NULL);
-
-    HGDIOBJ oldBmp = SelectObject(hdcMem, hbmColor);
-    DWORD* pixels = (DWORD*)pvBits;
-    for (int i = 0; i < size * size; i++) pixels[i] = 0x00000000;
-
-    HPEN hPen = CreatePen(PS_SOLID, 2, color);
-    HGDIOBJ oldPen = SelectObject(hdcMem, hPen);
-
-    Arc(hdcMem, 1, 2, 15, 16, 14, 6, 2, 6);
-    Arc(hdcMem, 4, 6, 12, 14, 11, 9, 5, 9);
-
-    SelectObject(hdcMem, oldPen);
-    DeleteObject(hPen);
-
-    HBRUSH hBrush = CreateSolidBrush(color);
-    HPEN hDotPen = CreatePen(PS_SOLID, 1, color);
-    HGDIOBJ oldBrush = SelectObject(hdcMem, hBrush);
-    oldPen = SelectObject(hdcMem, hDotPen);
-
-    Ellipse(hdcMem, 6, 11, 10, 15);
-
-    for (int i = 0; i < size * size; i++) {
-        if ((pixels[i] & 0x00FFFFFF) != 0) pixels[i] |= 0xFF000000;
+    static ULONG_PTR gdiplusToken = 0;
+    if (gdiplusToken == 0) {
+        Gdiplus::GdiplusStartupInput gdiplusStartupInput;
+        Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
     }
 
-    SelectObject(hdcMem, oldPen);
-    SelectObject(hdcMem, oldBrush);
-    SelectObject(hdcMem, oldBmp);
-    DeleteObject(hDotPen);
-    DeleteObject(hBrush);
-    DeleteDC(hdcMem);
-    ReleaseDC(NULL, hdcScreen);
+    const int size = 32; // Dibujamos a 32x32 para máxima nitidez en pantallas HD/FullHD
+    Gdiplus::Bitmap bmp(size, size, PixelFormat32bppARGB);
+    Gdiplus::Graphics g(&bmp);
 
-    ICONINFO ii = {};
-    ii.fIcon = TRUE;
-    ii.hbmMask = hbmMask;
-    ii.hbmColor = hbmColor;
-    HICON hIcon = CreateIconIndirect(&ii);
+    g.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
-    DeleteObject(hbmColor);
-    DeleteObject(hbmMask);
+    Gdiplus::Color gdipColor(255, GetRValue(color), GetGValue(color), GetBValue(color));
+
+    // Pincel redondeado para los 3 arcos (estilo Wi-Fi nativo de Windows)
+    Gdiplus::Pen pen(gdipColor, 2.7f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+
+    // Arco exterior (3º)
+    g.DrawArc(&pen, 2.5f, 5.0f, 27.0f, 27.0f, 225.0f, 90.0f);
+    // Arco medio (2º)
+    g.DrawArc(&pen, 7.0f, 9.5f, 18.0f, 18.0f, 225.0f, 90.0f);
+    // Arco interior (1º)
+    g.DrawArc(&pen, 11.5f, 14.0f, 9.0f, 9.0f, 225.0f, 90.0f);
+
+    // Punto emisor inferior
+    Gdiplus::SolidBrush brush(gdipColor);
+    g.FillEllipse(&brush, 13.7f, 20.5f, 4.6f, 4.6f);
+
+    HICON hIcon = NULL;
+    bmp.GetHICON(&hIcon);
     return hIcon;
 }
+
 
 inline HWND Tray_FindActionButton(HWND hWndParent, bool& outIsRunning) {
     HWND hChild = GetWindow(hWndParent, GW_CHILD);
@@ -577,7 +797,7 @@ inline void Tray_UpdateIcon(HWND hWnd, bool forceAdd = false) {
     t.nid.hIcon = running ? t.iconGreen : t.iconRed;
 
     wchar_t tip[128] = {};
-    swprintf_s(tip, L"Hotspot (%s) - %s", t.cfg.ip, running ? L"Activo" : L"Detenido");
+    swprintf_s(tip, L"Hotspot (%s) - %s%s", t.cfg.ip, running ? L"Activo" : L"Detenido", t.isSharing ? L" [Share ON]" : L"");
     wcscpy_s(t.nid.szTip, tip);
 
     if (forceAdd || !t.inTray) {
@@ -599,13 +819,53 @@ inline void Tray_Minimize(HWND hWnd) {
     ShowWindow(hWnd, SW_HIDE);
 }
 
+inline void Tray_ResizeLogsControl(HWND hWnd) {
+    RECT rcClient = {};
+    GetClientRect(hWnd, &rcClient);
+
+    HWND hLogs = NULL;
+    int maxRight = 0;
+    HWND hChild = GetWindow(hWnd, GW_CHILD);
+
+    while (hChild) {
+        wchar_t cls[64] = {};
+        GetClassNameW(hChild, cls, 64);
+        LONG style = GetWindowLongW(hChild, GWL_STYLE);
+
+        if (_wcsicmp(cls, L"Edit") == 0 && ((style & ES_MULTILINE) || (style & ES_READONLY))) {
+            RECT rcC = {};
+            GetWindowRect(hChild, &rcC);
+            MapWindowPoints(HWND_DESKTOP, hWnd, (LPPOINT)&rcC, 2);
+            if (rcC.left >= maxRight) {
+                maxRight = rcC.left;
+                hLogs = hChild;
+            }
+        }
+        hChild = GetWindow(hChild, GW_HWNDNEXT);
+    }
+
+    if (hLogs) {
+        RECT rcLogs = {};
+        GetWindowRect(hLogs, &rcLogs);
+        MapWindowPoints(HWND_DESKTOP, hWnd, (LPPOINT)&rcLogs, 2);
+        int newW = rcClient.right - rcLogs.left - 10;
+        int newH = rcClient.bottom - rcLogs.top - 10;
+        if (newW > 80 && newH > 50) {
+            SetWindowPos(hLogs, NULL, 0, 0, newW, newH, SWP_NOMOVE | SWP_NOZORDER);
+        }
+    }
+}
+
 inline void Tray_ApplyWindowGeometry(HWND hWnd) {
     TrayState& t = GetTray();
 
     if (t.geom.w > 200 && t.geom.h > 150) {
         UINT flags = SWP_NOZORDER | SWP_FRAMECHANGED;
-        if (t.geom.x == CW_USEDEFAULT || t.geom.y == CW_USEDEFAULT) flags |= SWP_NOMOVE;
+        if (t.geom.x == CW_USEDEFAULT || t.geom.y == CW_USEDEFAULT) {
+            flags |= SWP_NOMOVE;
+        }
         SetWindowPos(hWnd, NULL, t.geom.x, t.geom.y, t.geom.w, t.geom.h, flags);
+        Tray_ResizeLogsControl(hWnd);
         return;
     }
 
@@ -620,17 +880,15 @@ inline void Tray_ApplyWindowGeometry(HWND hWnd) {
         RECT rcChild = {};
         GetWindowRect(hChild, &rcChild);
         MapWindowPoints(HWND_DESKTOP, hWnd, (LPPOINT)&rcChild, 2);
-        if (rcChild.right > maxRight) maxRight = rcChild.right;
+        if (rcChild.right > maxRight) {
+            maxRight = rcChild.right;
+        }
         hChild = GetWindow(hChild, GW_HWNDNEXT);
     }
 
-    RECT rcClient = { 0, 0, (maxRight > 450 ? maxRight + 15 : 880), 100 };
-    AdjustWindowRectEx(&rcClient, (DWORD)GetWindowLongPtrW(hWnd, GWL_STYLE), GetMenu(hWnd) != NULL, (DWORD)GetWindowLongPtrW(hWnd, GWL_EXSTYLE));
-
-    int targetW = rcClient.right - rcClient.left;
-    if (targetW < curW) targetW = curW;
-
+    int targetW = (maxRight > 0) ? (maxRight + 24) : (curW + 280);
     SetWindowPos(hWnd, NULL, 0, 0, targetW, curH, SWP_NOMOVE | SWP_NOZORDER | SWP_FRAMECHANGED);
+    Tray_ResizeLogsControl(hWnd);
 }
 
 inline void Tray_Restore(HWND hWnd) {
@@ -641,13 +899,28 @@ inline void Tray_Restore(HWND hWnd) {
     SetForegroundWindow(hWnd);
 }
 
+//8
 inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     TrayState& t = GetTray();
+
+    if (msg == WM_SIZE && wParam != SIZE_MINIMIZED) {
+        Tray_ResizeLogsControl(hWnd);
+    }
 
     if (msg == WM_EXITSIZEMOVE) {
         Tray_SaveWindowGeometry(hWnd);
         return 0;
     }
+
+    if (msg == WM_TIMER && wParam == IDT_INIT_GEOM) {
+        KillTimer(hWnd, IDT_INIT_GEOM);
+        Tray_ApplyWindowGeometry(hWnd);
+        if (t.cfg.autoShare) {
+            Tray_SetIcsSharing(true, hWnd, false);
+        }
+        return 0;
+    }
+
     if (msg == WM_TIMER && wParam == IDT_AUTO_START) {
         KillTimer(hWnd, IDT_AUTO_START);
         bool running = false;
@@ -658,21 +931,30 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             Sleep(300);
             Tray_ApplyNetworkConfig(hWnd, false);
         }
+        if (t.cfg.autoShare) {
+            Tray_SetIcsSharing(true, hWnd, false);
+        }
         Tray_Minimize(hWnd);
         return 0;
     }
+
     if (msg == WM_TIMER && wParam == IDT_TRAY_STATUS) {
-        if (t.inTray) Tray_UpdateIcon(hWnd, false);
+        if (t.inTray) {
+            Tray_UpdateIcon(hWnd, false);
+        }
         return 0;
     }
+
     if (msg == WM_SYSCOMMAND && (wParam & 0xFFF0) == SC_MINIMIZE) {
         Tray_Minimize(hWnd);
         return 0;
     }
+
     if (msg == WM_CLOSE && !t.exiting) {
         Tray_Minimize(hWnd);
         return 0;
     }
+
     if (msg == WM_TRAYICON) {
         if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
             Tray_Restore(hWnd);
@@ -684,10 +966,11 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             GetCursorPos(&pt);
             HMENU hMenu = CreatePopupMenu();
             AppendMenuW(hMenu, MF_STRING, ID_TRAY_DISPLAY,  L"Display (Mostrar ventana + Logs)");
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CONFIG,   L"Configurar Red (IP / DNS)...");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CONFIG,   L"Configurar Red (IP / DNS / Share)...");
             AppendMenuW(hMenu, MF_STRING, ID_TRAY_ADAPTERS, L"Adapter Options (Conexiones de red)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, hBtn ? MF_STRING : MF_GRAYED, ID_TRAY_TOGGLE, running ? L"Stop Hotspot" : L"Start Hotspot");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_SHARE, t.isSharing ? L"Stop Share (ICS)" : L"Start Share (ICS)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, MF_STRING, ID_TRAY_EXIT, L"Salir");
 
@@ -701,6 +984,9 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 Tray_OpenConfigWindow(hWnd);
             } else if (cmd == ID_TRAY_ADAPTERS) {
                 ShellExecuteW(NULL, L"open", L"control.exe", L"ncpa.cpl", NULL, SW_SHOWNORMAL);
+            } else if (cmd == ID_TRAY_SHARE) {
+                Tray_SetIcsSharing(!t.isSharing, hWnd, true);
+                Tray_UpdateIcon(hWnd, false);
             } else if (cmd == ID_TRAY_TOGGLE && hBtn) {
                 if (!running) {
                     Tray_SyncHotspotFromUI(hWnd);
@@ -710,27 +996,36 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                 Sleep(300);
                 if (!running) {
                     Tray_ApplyNetworkConfig(hWnd, false);
+                    if (t.cfg.autoShare) {
+                        Tray_SetIcsSharing(true, hWnd, false);
+                    }
                 }
                 Tray_UpdateIcon(hWnd, false);
             } else if (cmd == ID_TRAY_EXIT) {
                 Tray_SyncHotspotFromUI(hWnd);
                 t.exiting = true;
                 KillTimer(hWnd, IDT_TRAY_STATUS);
-                if (t.inTray) Shell_NotifyIconW(NIM_DELETE, &t.nid);
+                if (t.inTray) {
+                    Shell_NotifyIconW(NIM_DELETE, &t.nid);
+                }
                 PostMessageW(hWnd, WM_CLOSE, 0, 0);
             }
         }
         return 0;
     }
+
     if (msg == WM_NCDESTROY) {
         Tray_SyncHotspotFromUI(hWnd);
         Tray_CleanAppRegistry();
         KillTimer(hWnd, IDT_TRAY_STATUS);
-        if (t.inTray) Shell_NotifyIconW(NIM_DELETE, &t.nid);
+        if (t.inTray) {
+            Shell_NotifyIconW(NIM_DELETE, &t.nid);
+        }
         if (t.iconGreen) DestroyIcon(t.iconGreen);
         if (t.iconRed) DestroyIcon(t.iconRed);
         RemoveWindowSubclass(hWnd, Tray_SubclassProc, uIdSubclass);
     }
+
     return DefSubclassProc(hWnd, msg, wParam, lParam);
 }
 
@@ -743,12 +1038,13 @@ inline LRESULT CALLBACK Tray_CbtProc(int nCode, WPARAM wParam, LPARAM lParam) {
             SetWindowSubclass(hWnd, Tray_SubclassProc, 1, 0);
             if (!t.uiPopulated) {
                 Tray_PushHotspotToUI(hWnd);
-                Tray_ApplyWindowGeometry(hWnd);
                 Tray_EnsurePersistentIcon(hWnd);
                 t.uiPopulated = true;
                 if (t.cmdStartFlag || t.hs.autoStart) {
                     Tray_Minimize(hWnd);
                     SetTimer(hWnd, IDT_AUTO_START, 350, NULL);
+                } else {
+                    SetTimer(hWnd, IDT_INIT_GEOM, 50, NULL);
                 }
             }
             UnhookWindowsHookEx(t.hook);
@@ -762,3 +1058,4 @@ inline void Tray_InstallHook() {
     Tray_LoadConfig();
     GetTray().hook = SetWindowsHookExW(WH_CBT, Tray_CbtProc, NULL, GetCurrentThreadId());
 }
+
