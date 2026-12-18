@@ -669,6 +669,10 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
             GetDlgItemTextW(hDlg, IDC_COMBO_SHARE, t.cfg.shareAdapter, 128);
 
+            // Para leer el estado de los checkboxes:
+            t.hs.autoStart = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTO, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+            t.cfg.autoShare = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTOSHARE, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
+
             Tray_SaveConfig();
             Tray_ApplyNetworkConfig(hDlg, true);
             DestroyWindow(hDlg);
