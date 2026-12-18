@@ -359,7 +359,10 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
                                         }
                                         pShareCfg->Release();
                                     }
-                                    NcFreeNetconProperties(pProps);
+                                    //NcFreeNetconProperties(pProps);
+                                    if (pProps->pszwName) CoTaskMemFree(pProps->pszwName);
+                                    if (pProps->pszwDeviceName) CoTaskMemFree(pProps->pszwDeviceName);
+                                    CoTaskMemFree(pProps);
                                 }
                                 pNetConn->Release();
                             }
