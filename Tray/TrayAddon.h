@@ -54,7 +54,7 @@ struct NetConfig {
     wchar_t mask[64]          = L"255.255.255.0";
     wchar_t dns[64]           = L"8.8.8.8";
     wchar_t dnsAlt[64]        = L"8.8.4.4";
-    wchar_t adapter[128]      = L"Wifi Hotspot";
+    wchar_t adapter[128]      = L"";
     wchar_t shareAdapter[128] = L"";
     int autoShare             = 0;
 };
@@ -234,7 +234,7 @@ inline void Tray_LoadConfig() {
     GetPrivateProfileStringW(L"Network", L"Mask", L"255.255.255.0", t.cfg.mask, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"DNS", L"8.8.8.8", t.cfg.dns, 64, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"DNSAlt", L"8.8.4.4", t.cfg.dnsAlt, 64, ini.c_str());
-    GetPrivateProfileStringW(L"Network", L"Adapter", L"Conexi\u00F3n de \u00E1rea local* 12", t.cfg.adapter, 128, ini.c_str());
+    GetPrivateProfileStringW(L"Network", L"Adapter", L"", t.cfg.adapter, 128, ini.c_str());
     GetPrivateProfileStringW(L"Network", L"shareAdapter", L"", t.cfg.shareAdapter, 128, ini.c_str());
     t.cfg.autoShare = GetPrivateProfileIntW(L"Network", L"AutoShare", 0, ini.c_str());
 
@@ -298,21 +298,100 @@ inline void Tray_SaveConfig() {
 //4
 inline std::vector<std::wstring> Tray_GetNetworkAdapters() {
     std::vector<std::wstring> list;
-    ULONG outBufLen = 15000;
-    PIP_ADAPTER_ADDRESSES pAddresses = (IP_ADAPTER_ADDRESSES*)HeapAlloc(GetProcessHeap(), 0, outBufLen);
+    HRESULT hr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+    bool didInit = SUCCEEDED(hr);
 
-    if (pAddresses && GetAdaptersAddresses(AF_UNSPEC, GAA_FLAG_INCLUDE_PREFIX, NULL, pAddresses, &outBufLen) == NO_ERROR) {
-        for (PIP_ADAPTER_ADDRESSES pCurr = pAddresses; pCurr != NULL; pCurr = pCurr->Next) {
-            if (pCurr->IfType != IF_TYPE_SOFTWARE_LOOPBACK && pCurr->FriendlyName) {
-                list.push_back(pCurr->FriendlyName);
+    INetSharingManager* pNSM = NULL;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetSharingManager), NULL, CLSCTX_ALL, __uuidof(INetSharingManager), (void**)&pNSM)) && pNSM) {
+        INetSharingEveryConnectionCollection* pEnumColl = NULL;
+        if (SUCCEEDED(pNSM->get_EnumEveryConnection(&pEnumColl)) && pEnumColl) {
+            IUnknown* pUnkEnum = NULL;
+            if (SUCCEEDED(pEnumColl->get__NewEnum(&pUnkEnum)) && pUnkEnum) {
+                IEnumVARIANT* pEnumVar = NULL;
+                if (SUCCEEDED(pUnkEnum->QueryInterface(__uuidof(IEnumVARIANT), (void**)&pEnumVar)) && pEnumVar) {
+                    VARIANT var;
+                    VariantInit(&var);
+                    while (pEnumVar->Next(1, &var, NULL) == S_OK) {
+                        if (var.vt == VT_UNKNOWN && var.punkVal) {
+                            INetConnection* pNetConn = NULL;
+                            if (SUCCEEDED(var.punkVal->QueryInterface(__uuidof(INetConnection), (void**)&pNetConn)) && pNetConn) {
+                                NETCON_PROPERTIES* pProps = NULL;
+                                if (SUCCEEDED(pNetConn->GetProperties(&pProps)) && pProps) {
+                                    if (pProps->pszwName && wcslen(pProps->pszwName) > 0) {
+                                        list.push_back(pProps->pszwName);
+                                    }
+                                    if (pProps->pszwName) CoTaskMemFree(pProps->pszwName);
+                                    if (pProps->pszwDeviceName) CoTaskMemFree(pProps->pszwDeviceName);
+                                    CoTaskMemFree(pProps);
+                                }
+                                pNetConn->Release();
+                            }
+                        }
+                        VariantClear(&var);
+                    }
+                    pEnumVar->Release();
+                }
+                pUnkEnum->Release();
             }
+            pEnumColl->Release();
         }
+        pNSM->Release();
     }
 
-    if (pAddresses) {
-        HeapFree(GetProcessHeap(), 0, pAddresses);
+    if (didInit) {
+        CoUninitialize();
     }
     return list;
+}
+
+inline std::wstring Tray_FindWifiDirectAdapterName() {
+    std::wstring foundName;
+    HRESULT hr = CoInitializeEx(0, COINIT_MULTITHREADED);
+    bool didInit = SUCCEEDED(hr);
+
+    IWbemLocator* pLoc = NULL;
+    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER, IID_IWbemLocator, (LPVOID*)&pLoc))) {
+        IWbemServices* pSvc = NULL;
+        if (SUCCEEDED(pLoc->ConnectServer(_bstr_t(L"ROOT\\CIMV2"), NULL, NULL, 0, 0, 0, 0, &pSvc))) {
+            CoSetProxyBlanket(pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
+
+            std::wstring query = L"SELECT NetConnectionID, PNPDeviceID, NetEnabled FROM Win32_NetworkAdapter WHERE PNPDeviceID LIKE '%VWIFIMP_WFD%'";
+            IEnumWbemClassObject* pEnum = NULL;
+            if (SUCCEEDED(pSvc->ExecQuery(_bstr_t(L"WQL"), _bstr_t(query.c_str()), WBEM_FLAG_FORWARD_ONLY, NULL, &pEnum))) {
+                IWbemClassObject* pObj = NULL;
+                ULONG ret = 0;
+                while (pEnum->Next(WBEM_INFINITE, 1, &pObj, &ret) == S_OK && ret > 0) {
+                    VARIANT vtName, vtEnabled;
+                    VariantInit(&vtName);
+                    VariantInit(&vtEnabled);
+
+                    if (SUCCEEDED(pObj->Get(L"NetConnectionID", 0, &vtName, 0, 0)) && vtName.vt == VT_BSTR && vtName.bstrVal) {
+                        std::wstring candidate(vtName.bstrVal);
+                        if (!candidate.empty()) {
+                            foundName = candidate;
+                            if (SUCCEEDED(pObj->Get(L"NetEnabled", 0, &vtEnabled, 0, 0)) && vtEnabled.vt == VT_BOOL && vtEnabled.boolVal == VARIANT_TRUE) {
+                                VariantClear(&vtName);
+                                VariantClear(&vtEnabled);
+                                pObj->Release();
+                                break;
+                            }
+                        }
+                    }
+                    VariantClear(&vtName);
+                    VariantClear(&vtEnabled);
+                    pObj->Release();
+                }
+                pEnum->Release();
+            }
+            pSvc->Release();
+        }
+        pLoc->Release();
+    }
+
+    if (didInit) {
+        CoUninitialize();
+    }
+    return foundName;
 }
 
 inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = false) {
@@ -363,10 +442,9 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
                                         }
                                         pShareCfg->Release();
                                     }
-                                    //NcFreeNetconProperties(pProps);
                                     if (pProps->pszwName) CoTaskMemFree(pProps->pszwName);
                                     if (pProps->pszwDeviceName) CoTaskMemFree(pProps->pszwDeviceName);
-                                    CoTaskMemFree(pProps);														  
+                                    CoTaskMemFree(pProps);
                                 }
                                 pNetConn->Release();
                             }
@@ -434,136 +512,51 @@ inline void Tray_RestartIcsServiceNative() {
     CloseServiceHandle(hSCM);
 }
 
-inline void Tray_RunHiddenCmd(const std::wstring& cmdLine) {
+inline bool Tray_RunNetsh(const std::wstring& args) {
     STARTUPINFOW si = {};
     si.cb = sizeof(si);
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = {};
-    std::wstring cmd = cmdLine;
+
+    std::wstring cmd = L"netsh.exe " + args;
     if (CreateProcessW(NULL, &cmd[0], NULL, NULL, FALSE, CREATE_NO_WINDOW, NULL, NULL, &si, &pi)) {
-        WaitForSingleObject(pi.hProcess, 4000);
+        WaitForSingleObject(pi.hProcess, 5000);
+        DWORD exitCode = 1;
+        GetExitCodeProcess(pi.hProcess, &exitCode);
         CloseHandle(pi.hProcess);
         CloseHandle(pi.hThread);
+        return (exitCode == 0);
     }
+    return false;
 }
 
-inline void Tray_SetAdapterIpWmiNative(const wchar_t* adapterName, const wchar_t* ip, const wchar_t* mask, const wchar_t* dns, const wchar_t* dnsAlt) {
+inline bool Tray_RenameAdapter(const wchar_t* oldName, const wchar_t* newName) {
+    if (!oldName || !newName || wcslen(oldName) == 0 || wcslen(newName) == 0) return false;
+    if (_wcsicmp(oldName, newName) == 0) return true;
+    std::wstring args = L"interface set interface name=\"" + std::wstring(oldName) + L"\" newname=\"" + std::wstring(newName) + L"\"";
+    return Tray_RunNetsh(args);
+}
+
+inline void Tray_SetAdapterIpAndDns(const wchar_t* adapterName, const wchar_t* ip, const wchar_t* mask, const wchar_t* dns, const wchar_t* dnsAlt) {
     if (!adapterName || wcslen(adapterName) == 0) return;
-
-    HRESULT hr = CoInitializeEx(0, COINIT_MULTITHREADED);
-    bool didInit = SUCCEEDED(hr);
-
-    IWbemLocator* pLoc = NULL;
-    if (SUCCEEDED(CoCreateInstance(CLSID_WbemLocator, 0, CLSCTX_INPROC_SERVER, IID_IWbemLocator, (LPVOID*)&pLoc))) {
-        IWbemServices* pSvc = NULL;
-        if (SUCCEEDED(pLoc->ConnectServer(_bstr_t(L"ROOT\\CIMV2"), NULL, NULL, 0, 0, 0, 0, &pSvc))) {
-            CoSetProxyBlanket(pSvc, RPC_C_AUTHN_WINNT, RPC_C_AUTHZ_NONE, NULL, RPC_C_AUTHN_LEVEL_CALL, RPC_C_IMP_LEVEL_IMPERSONATE, NULL, EOAC_NONE);
-
-            std::wstring query = L"SELECT InterfaceIndex FROM Win32_NetworkAdapter WHERE NetConnectionID = '" + std::wstring(adapterName) + L"'";
-            IEnumWbemClassObject* pEnum = NULL;
-            if (SUCCEEDED(pSvc->ExecQuery(_bstr_t(L"WQL"), _bstr_t(query.c_str()), WBEM_FLAG_FORWARD_ONLY, NULL, &pEnum))) {
-                IWbemClassObject* pObj = NULL;
-                ULONG ret = 0;
-                if (pEnum->Next(WBEM_INFINITE, 1, &pObj, &ret) == S_OK && ret > 0) {
-                    VARIANT vtIdx;
-                    VariantInit(&vtIdx);
-                    if (SUCCEEDED(pObj->Get(L"InterfaceIndex", 0, &vtIdx, 0, 0)) && vtIdx.vt == VT_I4) {
-                        wchar_t objPath[128] = {};
-                        swprintf_s(objPath, L"Win32_NetworkAdapterConfiguration.Index=%d", vtIdx.lVal);
-
-                        IWbemClassObject* pClass = NULL;
-                        if (SUCCEEDED(pSvc->GetObject(_bstr_t(L"Win32_NetworkAdapterConfiguration"), 0, NULL, &pClass, NULL))) {
-                            IWbemClassObject* pInStatic = NULL;
-                            if (SUCCEEDED(pClass->GetMethod(L"EnableStatic", 0, &pInStatic, NULL)) && pInStatic) {
-                                IWbemClassObject* pInstStatic = NULL;
-                                pInStatic->SpawnInstance(0, &pInstStatic);
-
-                                SAFEARRAY* saIp = SafeArrayCreateVector(VT_BSTR, 0, 1);
-                                SAFEARRAY* saMask = SafeArrayCreateVector(VT_BSTR, 0, 1);
-                                LONG idx = 0;
-                                BSTR bIp = SysAllocString(ip);
-                                BSTR bMask = SysAllocString(mask);
-                                SafeArrayPutElement(saIp, &idx, bIp);
-                                SafeArrayPutElement(saMask, &idx, bMask);
-
-                                VARIANT vIp, vMask;
-                                vIp.vt = VT_ARRAY | VT_BSTR;
-                                vIp.parray = saIp;
-                                vMask.vt = VT_ARRAY | VT_BSTR;
-                                vMask.parray = saMask;
-
-                                pInstStatic->Put(L"IPAddress", 0, &vIp, 0);
-                                pInstStatic->Put(L"SubnetMask", 0, &vMask, 0);
-
-                                IWbemClassObject* pOut = NULL;
-                                pSvc->ExecMethod(_bstr_t(objPath), _bstr_t(L"EnableStatic"), 0, NULL, pInstStatic, &pOut, NULL);
-                                if (pOut) pOut->Release();
-                                VariantClear(&vIp);
-                                VariantClear(&vMask);
-                                pInstStatic->Release();
-                                pInStatic->Release();
-                            }
-
-                            bool hasDns1 = (dns && wcslen(dns) > 0);
-                            bool hasDns2 = (dnsAlt && wcslen(dnsAlt) > 0);
-                            if (hasDns1 || hasDns2) {
-                                IWbemClassObject* pInDns = NULL;
-                                if (SUCCEEDED(pClass->GetMethod(L"SetDNSServerSearchOrder", 0, &pInDns, NULL)) && pInDns) {
-                                    IWbemClassObject* pInstDns = NULL;
-                                    pInDns->SpawnInstance(0, &pInstDns);
-
-                                    ULONG count = (hasDns1 && hasDns2) ? 2 : 1;
-                                    SAFEARRAY* saDns = SafeArrayCreateVector(VT_BSTR, 0, count);
-                                    LONG idx = 0;
-                                    if (hasDns1) {
-                                        BSTR bDns1 = SysAllocString(dns);
-                                        SafeArrayPutElement(saDns, &idx, bDns1);
-                                        idx++;
-                                    }
-                                    if (hasDns2) {
-                                        BSTR bDns2 = SysAllocString(dnsAlt);
-                                        SafeArrayPutElement(saDns, &idx, bDns2);
-                                    }
-
-                                    VARIANT vDns;
-                                    vDns.vt = VT_ARRAY | VT_BSTR;
-                                    vDns.parray = saDns;
-                                    pInstDns->Put(L"DNSServerSearchOrder", 0, &vDns, 0);
-
-                                    IWbemClassObject* pOut = NULL;
-                                    pSvc->ExecMethod(_bstr_t(objPath), _bstr_t(L"SetDNSServerSearchOrder"), 0, NULL, pInstDns, &pOut, NULL);
-                                    if (pOut) pOut->Release();
-                                    VariantClear(&vDns);
-                                    pInstDns->Release();
-                                    pInDns->Release();
-                                }
-                            }
-                            pClass->Release();
-                        }
-                    }
-                    VariantClear(&vtIdx);
-                    pObj->Release();
-                }
-                pEnum->Release();
-            }
-            pSvc->Release();
-        }
-        pLoc->Release();
-    }
-
-    if (didInit) {
-        CoUninitialize();
-    }
-
     std::wstring name(adapterName);
+
+    if (ip && wcslen(ip) > 0 && mask && wcslen(mask) > 0) {
+        std::wstring cmdIp = L"interface ipv4 set address name=\"" + name + L"\" source=static address=" + std::wstring(ip) + L" mask=" + std::wstring(mask) + L" gateway=none";
+        Tray_RunNetsh(cmdIp);
+    }
+
     if (dns && wcslen(dns) > 0) {
-        Tray_RunHiddenCmd(L"netsh interface ip set dns name=\"" + name + L"\" source=static addr=" + std::wstring(dns) + L" register=primary");
+        std::wstring cmdDns1 = L"interface ipv4 set dnsservers name=\"" + name + L"\" source=static address=" + std::wstring(dns) + L" register=primary validate=no";
+        Tray_RunNetsh(cmdDns1);
+
         if (dnsAlt && wcslen(dnsAlt) > 0) {
-            Tray_RunHiddenCmd(L"netsh interface ip add dns name=\"" + name + L"\" addr=" + std::wstring(dnsAlt) + L" index=2");
+            std::wstring cmdDns2 = L"interface ipv4 add dnsservers name=\"" + name + L"\" address=" + std::wstring(dnsAlt) + L" index=2 validate=no";
+            Tray_RunNetsh(cmdDns2);
         }
     } else {
-        Tray_RunHiddenCmd(L"netsh interface ip set dns name=\"" + name + L"\" source=dhcp");
+        Tray_RunNetsh(L"interface ipv4 set dnsservers name=\"" + name + L"\" source=dhcp");
     }
 }
 
@@ -589,10 +582,21 @@ inline bool Tray_ApplyNetworkConfig(HWND hOwner, bool showMsg) {
     RegCloseKey(hKey);
 
     Tray_RestartIcsServiceNative();
-    Tray_SetAdapterIpWmiNative(t.cfg.adapter, t.cfg.ip, t.cfg.mask, t.cfg.dns, t.cfg.dnsAlt);
+
+    // Detecta unívocamente el adaptador por driver VWIFIMP_WFD y lo renombra si el usuario indicó otro nombre
+    std::wstring currentWifiDirect = Tray_FindWifiDirectAdapterName();
+    if (!currentWifiDirect.empty()) {
+        if (wcslen(t.cfg.adapter) == 0) {
+            wcscpy_s(t.cfg.adapter, currentWifiDirect.c_str());
+        } else if (_wcsicmp(currentWifiDirect.c_str(), t.cfg.adapter) != 0) {
+            Tray_RenameAdapter(currentWifiDirect.c_str(), t.cfg.adapter);
+        }
+    }
+
+    Tray_SetAdapterIpAndDns(t.cfg.adapter, t.cfg.ip, t.cfg.mask, t.cfg.dns, t.cfg.dnsAlt);
 
     if (showMsg) {
-        MessageBoxW(hOwner, L"Configuraci\u00F3n de red aplicada de forma nativa.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
+        MessageBoxW(hOwner, L"Configuraci\u00F3n de red aplicada correctamente.", L"Red configurada", MB_ICONINFORMATION | MB_OK);
     }
     return true;
 }
@@ -626,25 +630,20 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
         addLabel(L"DNS Alternativo:", 114);
         addEdit(t.cfg.dnsAlt, 114, IDC_EDIT_DNS_ALT);
 
+        std::wstring detected = Tray_FindWifiDirectAdapterName();
+        const wchar_t* adapterInit = (wcslen(t.cfg.adapter) > 0) ? t.cfg.adapter : detected.c_str();
         addLabel(L"Adaptador Hotspot:", 147);
-        addEdit(t.cfg.adapter, 147, IDC_EDIT_ADAPTER);
+        addEdit(adapterInit, 147, IDC_EDIT_ADAPTER);
 
         addLabel(L"Internet (Share):", 180);
-        HWND hCmb = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, 150, 179, 210, 180, hDlg, (HMENU)IDC_COMBO_SHARE, NULL, NULL);
-        SendMessageW(hCmb, WM_SETFONT, (WPARAM)hFont, TRUE);
+        HWND hCmbShare = CreateWindowW(L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL, 150, 179, 210, 200, hDlg, (HMENU)IDC_COMBO_SHARE, NULL, NULL);
+        SendMessageW(hCmbShare, WM_SETFONT, (WPARAM)hFont, TRUE);
 
         std::vector<std::wstring> adapters = Tray_GetNetworkAdapters();
-        int selIdx = -1;
         for (size_t i = 0; i < adapters.size(); i++) {
-            SendMessageW(hCmb, CB_ADDSTRING, 0, (LPARAM)adapters[i].c_str());
-            if (_wcsicmp(adapters[i].c_str(), t.cfg.shareAdapter) == 0) {
-                selIdx = (int)i;
-            }
+            SendMessageW(hCmbShare, CB_ADDSTRING, 0, (LPARAM)adapters[i].c_str());
         }
-        if (selIdx >= 0) {
-            SendMessageW(hCmb, CB_SETCURSEL, selIdx, 0);
-        }
-        SetWindowTextW(hCmb, t.cfg.shareAdapter);
+        SetWindowTextW(hCmbShare, t.cfg.shareAdapter);
 
         HWND hChkAuto = CreateWindowW(L"BUTTON", L"Auto-Start (Encender Wi-Fi y minimizar al abrir)", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX, 15, 215, 345, 22, hDlg, (HMENU)IDC_CHK_AUTO, NULL, NULL);
         SendMessageW(hChkAuto, WM_SETFONT, (WPARAM)hFont, TRUE);
@@ -669,9 +668,6 @@ inline LRESULT CALLBACK Tray_ConfigDlgProc(HWND hDlg, UINT msg, WPARAM wParam, L
             GetDlgItemTextW(hDlg, IDC_EDIT_DNS_ALT, t.cfg.dnsAlt, 64);
             GetDlgItemTextW(hDlg, IDC_EDIT_ADAPTER, t.cfg.adapter, 128);
             GetDlgItemTextW(hDlg, IDC_COMBO_SHARE, t.cfg.shareAdapter, 128);
-
-            t.hs.autoStart = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTO, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
-            t.cfg.autoShare = (SendDlgItemMessageW(hDlg, IDC_CHK_AUTOSHARE, BM_GETCHECK, 0, 0) == BST_CHECKED) ? 1 : 0;
 
             Tray_SaveConfig();
             Tray_ApplyNetworkConfig(hDlg, true);
