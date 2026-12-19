@@ -85,6 +85,10 @@ struct TrayState {
     bool cmdStartFlag = false;
     HICON iconGreen = NULL;
     HICON iconRed = NULL;
+    HICON iconBlue = NULL;
+    wchar_t prevPublicAdapter[128] = L"";
+    wchar_t prevPrivateAdapter[128] = L"";
+    bool hasSavedPrevShare = false;
     NetConfig cfg;
     HotspotConfig hs;
     WinGeom geom;
@@ -394,6 +398,118 @@ inline std::wstring Tray_FindWifiDirectAdapterName() {
     return foundName;
 }
 
+inline void Tray_BackupCurrentIcsSharing(INetSharingManager* pNSM) {
+    TrayState& t = GetTray();
+    if (t.hasSavedPrevShare || !pNSM) return;
+
+    wchar_t foundPub[128] = {};
+    wchar_t foundPriv[128] = {};
+
+    INetSharingEveryConnectionCollection* pEnumColl = NULL;
+    if (SUCCEEDED(pNSM->get_EnumEveryConnection(&pEnumColl)) && pEnumColl) {
+        IUnknown* pUnkEnum = NULL;
+        if (SUCCEEDED(pEnumColl->get__NewEnum(&pUnkEnum)) && pUnkEnum) {
+            IEnumVARIANT* pEnumVar = NULL;
+            if (SUCCEEDED(pUnkEnum->QueryInterface(__uuidof(IEnumVARIANT), (void**)&pEnumVar)) && pEnumVar) {
+                VARIANT var;
+                VariantInit(&var);
+                while (pEnumVar->Next(1, &var, NULL) == S_OK) {
+                    if (var.vt == VT_UNKNOWN && var.punkVal) {
+                        INetConnection* pNetConn = NULL;
+                        if (SUCCEEDED(var.punkVal->QueryInterface(__uuidof(INetConnection), (void**)&pNetConn)) && pNetConn) {
+                            NETCON_PROPERTIES* pProps = NULL;
+                            if (SUCCEEDED(pNetConn->GetProperties(&pProps)) && pProps) {
+                                INetSharingConfiguration* pShareCfg = NULL;
+                                if (SUCCEEDED(pNSM->get_INetSharingConfigurationForINetConnection(pNetConn, &pShareCfg)) && pShareCfg) {
+                                    VARIANT_BOOL enabled = VARIANT_FALSE;
+                                    SHARINGCONNECTIONTYPE type = ICSSHARINGTYPE_PUBLIC;
+                                    if (SUCCEEDED(pShareCfg->get_SharingEnabled(&enabled)) && enabled == VARIANT_TRUE) {
+                                        if (SUCCEEDED(pShareCfg->get_SharingConnectionType(&type)) && pProps->pszwName) {
+                                            if (type == ICSSHARINGTYPE_PUBLIC) {
+                                                wcscpy_s(foundPub, pProps->pszwName);
+                                            } else if (type == ICSSHARINGTYPE_PRIVATE) {
+                                                wcscpy_s(foundPriv, pProps->pszwName);
+                                            }
+                                        }
+                                    }
+                                    pShareCfg->Release();
+                                }
+                                if (pProps->pszwName) CoTaskMemFree(pProps->pszwName);
+                                if (pProps->pszwDeviceName) CoTaskMemFree(pProps->pszwDeviceName);
+                                CoTaskMemFree(pProps);
+                            }
+                            pNetConn->Release();
+                        }
+                    }
+                    VariantClear(&var);
+                }
+                pEnumVar->Release();
+            }
+            pUnkEnum->Release();
+        }
+        pEnumColl->Release();
+    }
+
+    // Solo lo guarda si había un Share previo distinto al de nuestro Hotspot
+    if (wcslen(foundPub) > 0 && wcslen(foundPriv) > 0) {
+        if (_wcsicmp(foundPub, t.cfg.shareAdapter) != 0 || _wcsicmp(foundPriv, t.cfg.adapter) != 0) {
+            wcscpy_s(t.prevPublicAdapter, foundPub);
+            wcscpy_s(t.prevPrivateAdapter, foundPriv);
+            t.hasSavedPrevShare = true;
+        }
+    }
+}
+
+inline void Tray_RestorePreviousIcsSharing(INetSharingManager* pNSM) {
+    TrayState& t = GetTray();
+    if (!t.hasSavedPrevShare || !pNSM) return;
+
+    INetSharingEveryConnectionCollection* pEnumColl = NULL;
+    if (SUCCEEDED(pNSM->get_EnumEveryConnection(&pEnumColl)) && pEnumColl) {
+        IUnknown* pUnkEnum = NULL;
+        if (SUCCEEDED(pEnumColl->get__NewEnum(&pUnkEnum)) && pUnkEnum) {
+            IEnumVARIANT* pEnumVar = NULL;
+            if (SUCCEEDED(pUnkEnum->QueryInterface(__uuidof(IEnumVARIANT), (void**)&pEnumVar)) && pEnumVar) {
+                VARIANT var;
+                VariantInit(&var);
+                while (pEnumVar->Next(1, &var, NULL) == S_OK) {
+                    if (var.vt == VT_UNKNOWN && var.punkVal) {
+                        INetConnection* pNetConn = NULL;
+                        if (SUCCEEDED(var.punkVal->QueryInterface(__uuidof(INetConnection), (void**)&pNetConn)) && pNetConn) {
+                            NETCON_PROPERTIES* pProps = NULL;
+                            if (SUCCEEDED(pNetConn->GetProperties(&pProps)) && pProps) {
+                                INetSharingConfiguration* pShareCfg = NULL;
+                                if (SUCCEEDED(pNSM->get_INetSharingConfigurationForINetConnection(pNetConn, &pShareCfg)) && pShareCfg) {
+                                    if (pProps->pszwName) {
+                                        if (_wcsicmp(pProps->pszwName, t.prevPublicAdapter) == 0) {
+                                            pShareCfg->EnableSharing(ICSSHARINGTYPE_PUBLIC);
+                                        } else if (_wcsicmp(pProps->pszwName, t.prevPrivateAdapter) == 0) {
+                                            pShareCfg->EnableSharing(ICSSHARINGTYPE_PRIVATE);
+                                        }
+                                    }
+                                    pShareCfg->Release();
+                                }
+                                if (pProps->pszwName) CoTaskMemFree(pProps->pszwName);
+                                if (pProps->pszwDeviceName) CoTaskMemFree(pProps->pszwDeviceName);
+                                CoTaskMemFree(pProps);
+                            }
+                            pNetConn->Release();
+                        }
+                    }
+                    VariantClear(&var);
+                }
+                pEnumVar->Release();
+            }
+            pUnkEnum->Release();
+        }
+        pEnumColl->Release();
+    }
+
+    t.prevPublicAdapter[0] = L'\0';
+    t.prevPrivateAdapter[0] = L'\0';
+    t.hasSavedPrevShare = false;
+}
+
 inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = false) {
     TrayState& t = GetTray();
     if (wcslen(t.cfg.shareAdapter) == 0 || wcslen(t.cfg.adapter) == 0) {
@@ -410,6 +526,10 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
 
     INetSharingManager* pNSM = NULL;
     if (SUCCEEDED(CoCreateInstance(__uuidof(NetSharingManager), NULL, CLSCTX_ALL, __uuidof(INetSharingManager), (void**)&pNSM)) && pNSM) {
+        if (enable) {
+            Tray_BackupCurrentIcsSharing(pNSM);
+        }
+
         INetSharingEveryConnectionCollection* pEnumColl = NULL;
         if (SUCCEEDED(pNSM->get_EnumEveryConnection(&pEnumColl)) && pEnumColl) {
             IUnknown* pUnkEnum = NULL;
@@ -457,6 +577,10 @@ inline bool Tray_SetIcsSharing(bool enable, HWND hOwner = NULL, bool showMsg = f
             }
             pEnumColl->Release();
         }
+
+        if (!enable) {
+            Tray_RestorePreviousIcsSharing(pNSM);
+        }
         pNSM->Release();
     }
 
@@ -493,6 +617,18 @@ inline void Tray_EnablePrivilege(LPCWSTR privName) {
 }
 
 inline void Tray_RestartIcsServiceNative() {
+    // Respalda el Share previo antes de reiniciar icssvc para no perderlo
+    HRESULT hr = CoInitializeEx(0, COINIT_APARTMENTTHREADED);
+    bool didInit = SUCCEEDED(hr);
+    INetSharingManager* pNSM = NULL;
+    if (SUCCEEDED(CoCreateInstance(__uuidof(NetSharingManager), NULL, CLSCTX_ALL, __uuidof(INetSharingManager), (void**)&pNSM)) && pNSM) {
+        Tray_BackupCurrentIcsSharing(pNSM);
+        pNSM->Release();
+    }
+    if (didInit) {
+        CoUninitialize();
+    }
+
     SC_HANDLE hSCM = OpenSCManagerW(NULL, NULL, SC_MANAGER_CONNECT);
     if (!hSCM) return;
 
@@ -790,9 +926,9 @@ inline HWND Tray_FindActionButton(HWND hWndParent, bool& outIsRunning) {
 
 inline void Tray_UpdateIcon(HWND hWnd, bool forceAdd = false) {
     TrayState& t = GetTray();
-
-    if (!t.iconGreen) t.iconGreen = Tray_CreateStatusIcon(RGB(50, 225, 90));  //(40, 200, 70)
-    if (!t.iconRed)   t.iconRed   = Tray_CreateStatusIcon(RGB(255, 75, 75));  //(220, 50, 50)
+    if (!t.iconGreen) t.iconGreen = Tray_CreateStatusIcon(RGB(50, 225, 90));
+    if (!t.iconRed)   t.iconRed   = Tray_CreateStatusIcon(RGB(255, 75, 75));
+    if (!t.iconBlue)  t.iconBlue  = Tray_CreateStatusIcon(RGB(55, 165, 255));
 
     bool running = false;
     Tray_FindActionButton(hWnd, running);
@@ -803,7 +939,14 @@ inline void Tray_UpdateIcon(HWND hWnd, bool forceAdd = false) {
     t.nid.uID = 1;
     t.nid.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     t.nid.uCallbackMessage = WM_TRAYICON;
-    t.nid.hIcon = running ? t.iconGreen : t.iconRed;
+
+    if (!running) {
+        t.nid.hIcon = t.iconRed;
+    } else if (t.isSharing) {
+        t.nid.hIcon = t.iconBlue;
+    } else {
+        t.nid.hIcon = t.iconGreen;
+    }
 
     wchar_t tip[128] = {};
     swprintf_s(tip, L"Hotspot (%s) - %s%s", t.cfg.ip, running ? L"Activo" : L"Detenido", t.isSharing ? L" [Share ON]" : L"");
@@ -913,7 +1056,6 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
     TrayState& t = GetTray();
     static bool s_initialHideDone = false;
 
-    // Suprime el parpadeo inicial bloqueando el primer SWP_SHOWWINDOW antes de pintar la ventana
     if (msg == WM_WINDOWPOSCHANGING && !s_initialHideDone) {
         WINDOWPOS* wp = (WINDOWPOS*)lParam;
         if (wp && (wp->flags & SWP_SHOWWINDOW)) {
@@ -1030,10 +1172,15 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
                     if (t.cfg.autoShare) {
                         Tray_SetIcsSharing(true, hWnd, false);
                     }
+                } else if (t.isSharing || t.hasSavedPrevShare) {
+                    Tray_SetIcsSharing(false, hWnd, false);
                 }
                 Tray_UpdateIcon(hWnd, false);
             } else if (cmd == ID_TRAY_EXIT) {
                 Tray_SyncHotspotFromUI(hWnd);
+                if (t.isSharing || t.hasSavedPrevShare) {
+                    Tray_SetIcsSharing(false, hWnd, false);
+                }
                 t.exiting = true;
                 KillTimer(hWnd, IDT_TRAY_STATUS);
                 if (t.inTray) {
@@ -1054,6 +1201,7 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
         }
         if (t.iconGreen) DestroyIcon(t.iconGreen);
         if (t.iconRed) DestroyIcon(t.iconRed);
+        if (t.iconBlue) DestroyIcon(t.iconBlue);
         RemoveWindowSubclass(hWnd, Tray_SubclassProc, uIdSubclass);
     }
 
