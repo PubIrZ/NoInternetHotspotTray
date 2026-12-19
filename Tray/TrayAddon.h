@@ -717,7 +717,10 @@ inline HICON Tray_CreateStatusIcon(COLORREF color) {
         Gdiplus::GdiplusStartup(&gdiplusToken, &gdiplusStartupInput, NULL);
     }
 
-    const int size = 32; // Dibujamos a 32x32 para máxima nitidez en pantallas HD/FullHD
+    // Usa el tamaño nativo exacto de icono pequeño del sistema (16, 20, 24 o 32 según DPI)
+    int size = GetSystemMetrics(SM_CXSMICON);
+    if (size < 16) size = 16;
+
     Gdiplus::Bitmap bmp(size, size, PixelFormat32bppARGB);
     Gdiplus::Graphics g(&bmp);
 
@@ -725,23 +728,37 @@ inline HICON Tray_CreateStatusIcon(COLORREF color) {
     g.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
     g.Clear(Gdiplus::Color(0, 0, 0, 0));
 
+    float s = (float)size;
     Gdiplus::Color gdipColor(255, GetRValue(color), GetGValue(color), GetBValue(color));
 
-    // Pincel redondeado para los 3 arcos (estilo Wi-Fi nativo de Windows)
-    Gdiplus::Pen pen(gdipColor, 2.7f);
+    // Trazo más firme y proporcionado para que no se difumine en la barra de tareas
+    float stroke = s * 0.115f;
+    if (stroke < 1.7f) stroke = 1.7f;
+
+    Gdiplus::Pen pen(gdipColor, stroke);
     pen.SetStartCap(Gdiplus::LineCapRound);
     pen.SetEndCap(Gdiplus::LineCapRound);
 
-    // Arco exterior (3º)
-    g.DrawArc(&pen, 2.5f, 5.0f, 27.0f, 27.0f, 225.0f, 90.0f);
-    // Arco medio (2º)
-    g.DrawArc(&pen, 7.0f, 9.5f, 18.0f, 18.0f, 225.0f, 90.0f);
-    // Arco interior (1º)
-    g.DrawArc(&pen, 11.5f, 14.0f, 9.0f, 9.0f, 225.0f, 90.0f);
+    // Vértice concéntrico inferior (centro de los 3 arcos y del punto)
+    float cx = s * 0.50f;
+    float cy = s * 0.81f;
 
-    // Punto emisor inferior
+    // Ángulo de 78 grados (más esbelto como el de Windows, centrado arriba en 270°)
+    float sweepAngle = 78.0f;
+    float startAngle = 270.0f - (sweepAngle * 0.5f);
+
+    // Radios concéntricos con separación clara entre ondas
+    float radii[3] = { s * 0.65f, s * 0.45f, s * 0.25f };
+    for (int i = 0; i < 3; i++) {
+        float r = radii[i];
+        g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, startAngle, sweepAngle);
+    }
+
+    // Punto emisor inferior bien definido
+    float dotR = s * 0.095f;
+    if (dotR < 1.35f) dotR = 1.35f;
     Gdiplus::SolidBrush brush(gdipColor);
-    g.FillEllipse(&brush, 13.7f, 20.5f, 4.6f, 4.6f);
+    g.FillEllipse(&brush, cx - dotR, cy - dotR, dotR * 2.0f, dotR * 2.0f);
 
     HICON hIcon = NULL;
     bmp.GetHICON(&hIcon);
@@ -773,8 +790,9 @@ inline HWND Tray_FindActionButton(HWND hWndParent, bool& outIsRunning) {
 
 inline void Tray_UpdateIcon(HWND hWnd, bool forceAdd = false) {
     TrayState& t = GetTray();
-    if (!t.iconGreen) t.iconGreen = Tray_CreateStatusIcon(RGB(40, 200, 70));
-    if (!t.iconRed)   t.iconRed   = Tray_CreateStatusIcon(RGB(220, 50, 50));
+
+    if (!t.iconGreen) t.iconGreen = Tray_CreateStatusIcon(RGB(50, 225, 90));  //(40, 200, 70)
+    if (!t.iconRed)   t.iconRed   = Tray_CreateStatusIcon(RGB(255, 75, 75));  //(220, 50, 50)
 
     bool running = false;
     Tray_FindActionButton(hWnd, running);
@@ -893,6 +911,17 @@ inline void Tray_Restore(HWND hWnd) {
 //8
 inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, UINT_PTR uIdSubclass, DWORD_PTR dwRefData) {
     TrayState& t = GetTray();
+    static bool s_initialHideDone = false;
+
+    // Suprime el parpadeo inicial bloqueando el primer SWP_SHOWWINDOW antes de pintar la ventana
+    if (msg == WM_WINDOWPOSCHANGING && !s_initialHideDone) {
+        WINDOWPOS* wp = (WINDOWPOS*)lParam;
+        if (wp && (wp->flags & SWP_SHOWWINDOW)) {
+            wp->flags &= ~SWP_SHOWWINDOW;
+            wp->flags |= SWP_HIDEWINDOW;
+            s_initialHideDone = true;
+        }
+    }
 
     if (msg == WM_SIZE && wParam != SIZE_MINIMIZED) {
         Tray_ResizeLogsControl(hWnd);
@@ -905,7 +934,6 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
 
     if (msg == WM_TIMER && wParam == IDT_INIT_GEOM) {
         KillTimer(hWnd, IDT_INIT_GEOM);
-        Tray_ApplyWindowGeometry(hWnd);
         if (t.cfg.autoShare) {
             Tray_SetIcsSharing(true, hWnd, false);
         }
@@ -947,17 +975,24 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
     }
 
     if (msg == WM_TRAYICON) {
-        if (lParam == WM_LBUTTONDBLCLK || lParam == WM_LBUTTONUP) {
-            Tray_Restore(hWnd);
+        if (lParam == WM_LBUTTONUP || lParam == WM_LBUTTONDBLCLK) {
+            if (IsWindowVisible(hWnd)) {
+                Tray_Minimize(hWnd);
+            } else {
+                s_initialHideDone = true;
+                Tray_Restore(hWnd);
+            }
         } else if (lParam == WM_RBUTTONUP) {
             bool running = false;
+            bool visible = (IsWindowVisible(hWnd) != FALSE);
             HWND hBtn = Tray_FindActionButton(hWnd, running);
 
             POINT pt;
             GetCursorPos(&pt);
             HMENU hMenu = CreatePopupMenu();
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_DISPLAY,  L"Display (Mostrar ventana + Logs)");
-            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CONFIG,   L"Configurar Red (IP / DNS / Share)...");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_DISPLAY,
+                visible ? L"Hotspot (Ocultar ventana + Logs)" : L"Hotspot (Mostrar ventana + Logs)");
+            AppendMenuW(hMenu, MF_STRING, ID_TRAY_CONFIG, L"Configurar Red (IP / DNS / Share)...");
             AppendMenuW(hMenu, MF_STRING, ID_TRAY_ADAPTERS, L"Adapter Options (Conexiones de red)");
             AppendMenuW(hMenu, MF_SEPARATOR, 0, NULL);
             AppendMenuW(hMenu, hBtn ? MF_STRING : MF_GRAYED, ID_TRAY_TOGGLE, running ? L"Stop Hotspot" : L"Start Hotspot");
@@ -970,7 +1005,12 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
             DestroyMenu(hMenu);
 
             if (cmd == ID_TRAY_DISPLAY) {
-                Tray_Restore(hWnd);
+                if (visible) {
+                    Tray_Minimize(hWnd);
+                } else {
+                    s_initialHideDone = true;
+                    Tray_Restore(hWnd);
+                }
             } else if (cmd == ID_TRAY_CONFIG) {
                 Tray_OpenConfigWindow(hWnd);
             } else if (cmd == ID_TRAY_ADAPTERS) {
@@ -1021,22 +1061,28 @@ inline LRESULT CALLBACK Tray_SubclassProc(HWND hWnd, UINT msg, WPARAM wParam, LP
 }
 
 inline LRESULT CALLBACK Tray_CbtProc(int nCode, WPARAM wParam, LPARAM lParam) {
-    if (nCode == HCBT_ACTIVATE) {
+    // Engancha el subclass desde HCBT_CREATEWND para capturar WM_WINDOWPOSCHANGING antes de que se muestre
+    if (nCode == HCBT_CREATEWND) {
         HWND hWnd = (HWND)wParam;
-        if (hWnd && GetParent(hWnd) == NULL && (GetWindowLongPtrW(hWnd, GWL_STYLE) & WS_OVERLAPPEDWINDOW)) {
+        CBT_CREATEWNDW* pCreate = (CBT_CREATEWNDW*)lParam;
+        if (hWnd && pCreate && pCreate->lpcs && pCreate->lpcs->hwndParent == NULL && (pCreate->lpcs->style & WS_OVERLAPPEDWINDOW)) {
             TrayState& t = GetTray();
             t.hMainWnd = hWnd;
             SetWindowSubclass(hWnd, Tray_SubclassProc, 1, 0);
-            if (!t.uiPopulated) {
-                Tray_PushHotspotToUI(hWnd);
-                Tray_EnsurePersistentIcon(hWnd);
-                t.uiPopulated = true;
-                if (t.cmdStartFlag || t.hs.autoStart) {
-                    Tray_Minimize(hWnd);
-                    SetTimer(hWnd, IDT_AUTO_START, 350, NULL);
-                } else {
-                    SetTimer(hWnd, IDT_INIT_GEOM, 50, NULL);
-                }
+        }
+    } else if (nCode == HCBT_ACTIVATE) {
+        HWND hWnd = (HWND)wParam;
+        TrayState& t = GetTray();
+        if (hWnd && hWnd == t.hMainWnd && !t.uiPopulated) {
+            Tray_PushHotspotToUI(hWnd);
+            Tray_EnsurePersistentIcon(hWnd);
+            t.uiPopulated = true;
+            Tray_Minimize(hWnd);
+
+            if (t.cmdStartFlag || t.hs.autoStart) {
+                SetTimer(hWnd, IDT_AUTO_START, 350, NULL);
+            } else if (t.cfg.autoShare) {
+                SetTimer(hWnd, IDT_INIT_GEOM, 50, NULL);
             }
             UnhookWindowsHookEx(t.hook);
             t.hook = NULL;
